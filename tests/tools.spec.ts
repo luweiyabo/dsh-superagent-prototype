@@ -45,9 +45,10 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   const skills = { built_in: ['dsh-superagent-feishu', 'dsh-superagent-github'], team: [] }
   expect(await read('prompts')).toMatchObject({ revision: 0, read: 'prompts/0', skills, items: [expect.objectContaining({ revision: 0 })], next_offset: null })
   const models = [{ id: 'm1', name: 'One' }, { id: 'm2', name: 'Two' }]
-  const catalog = { default: { provider: 'p', model: 'm1' }, groups: [{ id: 'p', name: 'Provider', models }], failures: [] }
-  Object.assign(h.controller, { modelCatalog: vi.fn(async () => catalog) })
+  const catalog = { default: { provider: 'p', model: 'm1' }, routableProviders: ['p'], groups: [{ id: 'p', name: 'Provider', models }], failures: [] }
+  h.modelController.catalog.mockResolvedValueOnce(catalog)
   expect(await read('models')).toMatchObject({ providers: [{ id: 'p', count: 2, read: 'models/p' }], roles: expect.any(Object) })
+  h.modelController.catalog.mockResolvedValueOnce(catalog)
   expect(await read('models/p', { limit: 1 })).toEqual({ items: [models[0]], next_offset: 1 })
   await expect(read('ticket')).rejects.toThrow('Unknown context resource')
   // A list page holds at most 50 items, the prompt history too.
@@ -345,8 +346,12 @@ it('reads a ticket with the ids it is tied to, its reports by assignment, and it
   expect(await read(`ticket/${ticket.id}/input/text:long`)).toMatchObject({ text: page.text })
   expect(await read(`ticket/${ticket.id}/inputs`, { offset: 20 })).toMatchObject({ items: expect.objectContaining({ length: 4 }), next_offset: null })
   expect(await read(details.assignments.items[0]!.report.read)).toMatchObject({ text: report(7).summary.slice(0, 4000) })
-  vi.mocked(h.controller.inspect).mockResolvedValueOnce({ events: [{ type: 'assistant/message', data: { message: { role: 'assistant',
-    content: [{ type: 'text', text: `I fixed the margin. ${'Details. '.repeat(20)}` }] } } }] } as never)
+  const entry = { type: 'assistant/message', data: { message: { role: 'assistant',
+    content: [{ type: 'text', text: `I fixed the margin. ${'Details. '.repeat(20)}` }] } } }
+  vi.mocked(h.persistence.open).mockResolvedValueOnce({
+    read: vi.fn().mockResolvedValueOnce({ events: [entry] }).mockResolvedValue({ events: [] }),
+    [Symbol.asyncDispose]: async () => {},
+  } as never)
   const transcript = JSON.parse((await read(`ticket/${ticket.id}/transcript`) as { text: string }).text) as { preview: string; read: string }
   expect(transcript).toMatchObject({ preview: expect.stringMatching(/^I fixed the margin\./), read: `ticket/${ticket.id}/message/0` })
   expect(transcript.preview.length).toBeLessThanOrEqual(80)
