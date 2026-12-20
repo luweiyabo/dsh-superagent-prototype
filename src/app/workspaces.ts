@@ -114,7 +114,7 @@ export class WorkspaceManager {
       this.workspaces = loaded.workspaces
       this.activeId = loaded.activeId
     }
-    const changed = this.ensureDefault()
+    const changed = this.ensureDefault() || loaded?.changed === true
     if (!loaded || changed) this.persist()
   }
 
@@ -129,10 +129,10 @@ export class WorkspaceManager {
     return record ? clone(record) : undefined
   }
 
-  /** Returns the active workspace, falling back to default if the active id is missing or archived. */
+  /** Returns the active workspace, falling back to default if the active workspace is missing, paused, or archived. */
   active(): WorkspaceRecord {
     const current = this.find(this.activeId)
-    if (current && current.status !== 'archived') return clone(current)
+    if (current && current.status === 'active') return clone(current)
     const fallback = this.find('default')
     if (!fallback) throw new Error('Default workspace is missing')
     return clone(fallback)
@@ -347,7 +347,7 @@ export class WorkspaceManager {
     return record
   }
 
-  private load(): { activeId: string; workspaces: WorkspaceRecord[] } | undefined {
+  private load(): { activeId: string; workspaces: WorkspaceRecord[]; changed: boolean } | undefined {
     if (!existsSync(this.registryPath)) return undefined
     let parsed: unknown
     try {
@@ -361,6 +361,7 @@ export class WorkspaceManager {
     if (!Array.isArray(registry.workspaces)) throw new Error('Workspace registry is missing its workspaces list')
     const workspaces: WorkspaceRecord[] = []
     const seen = new Set<string>()
+    let changed = false
     for (const item of registry.workspaces) {
       if (!item || typeof item !== 'object') throw new Error('Invalid workspace record in registry')
       const record = item as Partial<WorkspaceRecord>
@@ -375,11 +376,13 @@ export class WorkspaceManager {
       if (typeof record.stateDir !== 'string' || !record.stateDir) throw new Error(`Workspace ${record.id} has no stateDir`)
       const createdAt = validTimestamp(record.createdAt) ? record.createdAt : this.now()
       const updatedAt = validTimestamp(record.updatedAt) ? record.updatedAt : createdAt
+      const stateDir = record.id === 'default' ? this.stateDir : this.workspacePath(record.id)
+      if (record.stateDir !== stateDir) changed = true
       const normalized: WorkspaceRecord = {
         id: record.id,
         name: record.name,
         status: record.status,
-        stateDir: record.id === 'default' ? this.stateDir : record.stateDir,
+        stateDir,
         createdAt,
         updatedAt,
       }
@@ -391,9 +394,10 @@ export class WorkspaceManager {
       }
       workspaces.push(normalized)
     }
-    const activeId = typeof registry.activeId === 'string' && workspaces.some(item => item.id === registry.activeId && item.status !== 'archived')
+    const activeId = typeof registry.activeId === 'string' && workspaces.some(item => item.id === registry.activeId && item.status === 'active')
       ? registry.activeId : 'default'
-    return { activeId, workspaces }
+    if (activeId !== registry.activeId) changed = true
+    return { activeId, workspaces, changed }
   }
 
   private ensureDefault(): boolean {
@@ -415,11 +419,9 @@ export class WorkspaceManager {
       changed = true
     }
     this.ensureWorkspaceDir(this.stateDir)
-    if (!this.find(this.activeId) || this.find(this.activeId)?.status === 'archived') {
-      if (this.activeId !== 'default') {
-        this.activeId = 'default'
-        changed = true
-      }
+    if (this.find(this.activeId)?.status !== 'active' && this.activeId !== 'default') {
+      this.activeId = 'default'
+      changed = true
     }
     return changed
   }

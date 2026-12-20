@@ -160,8 +160,8 @@ export class ContextGovernor {
     const questions = [...input.pendingQuestions ?? []].slice(0, MAX_PENDING_QUESTIONS)
     const candidates = [...input.activeCandidates ?? []].slice(0, this.maxCandidateCards)
     const events = [...input.recentEvents ?? []].slice(-MAX_RECENT_EVENTS)
-    const constraints = [...input.humanConstraints ?? []]
-    const references = [...input.references ?? []]
+    const constraints = [...input.humanConstraints ?? []].slice(0, 20).map(item => item.slice(0, 500))
+    const references = [...input.references ?? []].slice(0, 100)
     const snapshot: ContextSnapshot = {
       logicalMasterId: this.logicalMasterId,
       physicalSessionId: session.physicalSessionId,
@@ -185,6 +185,8 @@ export class ContextGovernor {
       if (snapshot.activeCandidates.length) { snapshot.activeCandidates.pop(); continue }
       if (snapshot.pendingQuestions.length) { snapshot.pendingQuestions.pop(); continue }
       if (snapshot.activeTickets.length) { snapshot.activeTickets.pop(); continue }
+      if (snapshot.references.length > 1) { snapshot.references.pop(); continue }
+      if (snapshot.humanConstraints.length > 1) { snapshot.humanConstraints.pop(); continue }
       break
     }
     const estimatedTokens = this.measure(snapshot)
@@ -258,6 +260,14 @@ export class ContextGovernor {
     const next: ContextSession = { logicalMasterId: this.logicalMasterId, physicalSessionId: to, epoch }
     this.kv.set(this.sessionKey, next)
     return { from: current.physicalSessionId, to, epoch, at }
+  }
+
+  /** Restores a previously read Session mapping, used to roll back a failed rollover. */
+  restoreSession(session: ContextSession): void {
+    if (session.logicalMasterId !== this.logicalMasterId || !session.physicalSessionId || !Number.isInteger(session.epoch) || session.epoch < 1) {
+      throw new Error('Cannot restore an invalid Session mapping')
+    }
+    this.kv.set(this.sessionKey, clone(session))
   }
 
   /** Admits a candidate card if it is new and the pending-card cap has room; duplicate eval IDs return true without consuming a slot. */

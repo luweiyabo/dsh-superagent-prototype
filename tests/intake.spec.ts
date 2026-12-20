@@ -301,6 +301,7 @@ describe('chat-intake source kind', () => {
       addressed: 'direct',
       at: NOW,
       text: 'Title\n\nSummary',
+      channel: { source: SOURCE, thread: 'chat-intake:s1', address: { sessionId: 's1' } },
       meta: {
         sessionId: 's1',
         proposalToken: 'token',

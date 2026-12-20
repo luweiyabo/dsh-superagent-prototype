@@ -15,6 +15,8 @@ export interface OutboxHost {
   readonly commands: Commands
   /** Optional notification policy; when absent every message is delivered as before. */
   readonly notification?: Pick<NotificationService, 'admit'>
+  /** Active workspace id used for workspace-level notification preferences. */
+  readonly workspace?: () => string
   /** Optional metrics sink for notification/delivery counters. */
   readonly metrics?: Pick<MetricsService, 'recordNotification'>
   /** Optional redactor applied to outbound text before it is stored or sent. */
@@ -38,14 +40,23 @@ export class Outbox implements OutboxPort {
       : Object.defineProperty({ ...input, text: redacted }, 'purpose', { value: input.purpose, enumerable: false, configurable: true }) as OutboundMessage
     // Validate IM reply length here; acknowledgements are already validated when decided.
     if (message.kind === 'reply' && message.channel.source === 'feishu') checkedImText(message.text)
+    const { store, effects } = this.host
     if (this.host.notification) {
-      const decision = this.host.notification.admit({ source: message.channel.source, ticketId: message.ticketId,
+      const workspace = this.host.workspace?.()
+      const decision = this.host.notification.admit({ source: message.channel.source,
+        ...(workspace ? { workspace } : {}), ticketId: message.ticketId,
         messageId: message.id, kind: message.kind, ...(message.purpose ? { purpose: message.purpose } : {}) })
       this.host.metrics?.recordNotification({ ...(message.ticketId ? { ticketId: message.ticketId } : {}),
         source: message.channel.source, channel: message.channel.thread, kind: message.kind, deduped: decision.reason === 'duplicate' })
-      if (!decision.send) return
+      if (!decision.send) {
+        if (decision.reason !== 'duplicate') {
+          store.atomic(() => {
+            if (store.receipts.add(message)) store.receipts.settle(message, 'notificationPolicy')
+          })
+        }
+        return
+      }
     }
-    const { store, effects } = this.host
     store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
   }
   status(id: string): ReplyStatus | undefined { return this.host.store.receipts.get(id)?.status }

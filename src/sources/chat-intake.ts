@@ -58,6 +58,7 @@ export function chatIntakeTrigger(input: ChatIntakeTriggerInput): IntakeTrigger 
     addressed: 'direct',
     at: input.at ?? new Date().toISOString(),
     text: [input.title, input.summary].filter(part => part.trim().length > 0).join('\n\n'),
+    channel: { source: SOURCE, thread: chatIntakeThreadKey(input.sessionId), address: { sessionId: input.sessionId } },
     meta,
   }
 }

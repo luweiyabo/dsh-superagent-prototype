@@ -65,7 +65,7 @@ export interface Api {
   'POST workspaces/:id/export': { response: WorkspaceExport }
   'POST workspaces/import': { body: { data: WorkspaceExport; overwrite?: boolean }; response: WorkspaceRecord }
   'DELETE workspaces/:id': { response: { removed: WorkspaceRecord } }
-  'GET intake': { response: { operatorId: string; registered: boolean; allowed: boolean; sessions: IntakeSession[] } }
+  'GET intake': { response: { operatorId: string; registered: boolean; allowed: boolean; sessions: IntakeSession[]; outbox: OutboundMessage[] } }
   'PUT intake/config': { body: { operatorId?: string; allowOperator?: boolean }; response: { operatorId: string; allowed: boolean } }
   'POST intake/sessions': { response: IntakeSession }
   'GET intake/sessions/:id': { response: IntakeSession }
@@ -88,7 +88,7 @@ export interface Api {
   'GET cleanup': { response: { config: ResolvedCleanupConfig; plan: CleanupPlan } }
   'POST cleanup/plan': { body: { ticketIds?: string[]; includeOrphans?: boolean }; response: CleanupPlan }
   'POST cleanup/run': { body: { dryRun?: boolean; ticketIds?: string[] }; response: CleanupReport }
-  'PUT cleanup/config': { body: CleanupConfig; response: ResolvedCleanupConfig }
+  'PUT cleanup/config': { body: Omit<CleanupConfig, 'allowDirty' | 'executionRoot'>; response: ResolvedCleanupConfig }
   'POST cleanup/workspaces': { body: { dryRun?: boolean }; response: { ids: string[] } }
   'GET ops': { response: OpsDiagnostics }
   'POST ops/backup': { body: { label?: string }; response: BackupRecord }

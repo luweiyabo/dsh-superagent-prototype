@@ -130,6 +130,7 @@ export class ChatIntake {
       : { id: sessionId, operatorId: this.operatorId, state: 'clarifying', messages: [], createdAt: at, updatedAt: at }
     this.assertOwned(session)
     session.messages.push({ role: 'user', text, at })
+    if (session.messages.length > 200) session.messages = session.messages.slice(-200)
     session.state = 'clarifying'
     delete session.proposal
     delete session.rejection
@@ -245,16 +246,16 @@ export class ChatIntake {
     return clone(session)
   }
 
-  /** Returns a session by id. */
+  /** Returns a session owned by this operator, or undefined for unknown or other operators' sessions. */
   get(sessionId: string): IntakeSession | undefined {
     const session = this.kv.get<IntakeSession>(this.sessionKey(sessionId))
-    return session ? clone(session) : undefined
+    return session && session.operatorId === this.operatorId ? clone(session) : undefined
   }
 
-  /** Returns the message history of a session, or an empty list when the session is unknown. */
+  /** Returns the message history of an owned session, or an empty list when unknown or owned by another operator. */
   history(sessionId: string): IntakeMessage[] {
     const session = this.kv.get<IntakeSession>(this.sessionKey(sessionId))
-    return session ? clone(session.messages) : []
+    return session && session.operatorId === this.operatorId ? clone(session.messages) : []
   }
 
   /** All persisted sessions owned by this operator, oldest first. */

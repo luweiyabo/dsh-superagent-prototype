@@ -20,12 +20,14 @@ afterEach(() => {
 
 interface Request { sessionId: string; cwd?: string; workspaceId?: string; agentPreset?: string }
 
-function setup(options: { failFirstCreate?: boolean } = {}) {
+function setup(options: { failFirstCreate?: boolean; firstError?: string } = {}) {
   const directory = tempDir()
   const agent = { id: 'worker-ticket-1', session: { header: { parentSession: undefined } } }
   let created = false
   const create = vi.fn(async (request: Request) => {
-    if (options.failFirstCreate && create.mock.calls.length === 1) throw new Error('session.create does not accept cwd')
+    if ((options.failFirstCreate || options.firstError) && create.mock.calls.length === 1) {
+      throw new Error(options.firstError ?? 'session.create does not accept cwd')
+    }
     created = true
     return { sessionId: request.sessionId }
   })
@@ -75,4 +77,11 @@ it('falls back to workspaceRegistry.create and workspaceId when sessionControlle
   expect(harness.create.mock.calls[1]![0]).toEqual({ sessionId: 'worker-ticket-1', workspaceId: `workspace:${harness.directory}`, agentPreset: WORKER_PRESET })
   expect(harness.create.mock.calls[1]![0]).not.toHaveProperty('cwd')
   expect(harness.rename).toHaveBeenCalledWith({ sessionId: 'worker-ticket-1', title: 'Fix' })
+})
+
+it('rethrows unrelated Session creation errors without falling back to a DSH Workspace', async () => {
+  const harness = setup({ firstError: 'database is locked' })
+  await expect(harness.sessions.ensure('worker-ticket-1', harness.directory, 'Fix', 'worker')).rejects.toThrow('database is locked')
+  expect(harness.create).toHaveBeenCalledTimes(1)
+  expect(harness.workspaceCreate).not.toHaveBeenCalled()
 })

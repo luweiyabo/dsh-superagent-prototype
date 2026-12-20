@@ -1,5 +1,5 @@
 /** Integration tests for the governance and operations management API on a running Runtime. */
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
@@ -16,16 +16,29 @@ it('exposes context governance, checkpointing, and physical Session epoch rollov
   const checkpoint = await h.api('POST', 'context/checkpoint', { reason: 'test' })
   expect(checkpoint.status).toBe(200)
   expect(checkpoint.body).toMatchObject({ reason: 'test' })
-  const rollover = await h.api('POST', 'context/rollover', { nextPhysicalId: 'master-physical-2' })
+  const nextPhysicalId = `${h.runtime.logicalMasterId}-e2`
+  const rollover = await h.api('POST', 'context/rollover', { nextPhysicalId })
   expect(rollover.status).toBe(200)
-  expect(rollover.body).toMatchObject({ to: 'master-physical-2', epoch: 2,
-    session: { logicalMasterId: h.runtime.logicalMasterId, physicalSessionId: 'master-physical-2', epoch: 2 } })
+  expect(rollover.body).toMatchObject({ to: nextPhysicalId, epoch: 2,
+    session: { logicalMasterId: h.runtime.logicalMasterId, physicalSessionId: nextPhysicalId, epoch: 2 } })
   const after = await h.api('GET', 'context')
-  expect(after.body).toMatchObject({ session: { logicalMasterId: h.runtime.logicalMasterId, physicalSessionId: 'master-physical-2', epoch: 2 } })
+  expect(after.body).toMatchObject({ session: { logicalMasterId: h.runtime.logicalMasterId, physicalSessionId: nextPhysicalId, epoch: 2 } })
   expect((after.body.checkpoints as unknown[]).length).toBeGreaterThanOrEqual(2)
-  expect(h.runtime.masterId).toBe('master-physical-2')
+  expect(h.runtime.masterId).toBe(nextPhysicalId)
   const audit = await h.api('GET', 'security')
   expect((audit.body.events as { action: string }[]).some(event => event.action === 'context.rollover')).toBe(true)
+})
+
+it('rejects invalid rollover targets and rolls back the mapping when restoring the new Session fails', async () => {
+  const before = h.runtime.contextGovernor.session()
+  await expect(h.runtime.rolloverMasterSession('unexpected-id')).rejects.toThrow('nextPhysicalId must be')
+  expect(h.runtime.contextGovernor.session()).toEqual(before)
+  const ensure = vi.spyOn(h.runtime.sessions, 'ensure').mockRejectedValueOnce(new Error('session create failed'))
+  try {
+    await expect(h.runtime.rolloverMasterSession(`${before.logicalMasterId}-e${before.epoch + 1}`)).rejects.toThrow('session create failed')
+    expect(h.runtime.contextGovernor.session()).toEqual(before)
+    expect(h.runtime.masterId).toBe(before.physicalSessionId)
+  } finally { ensure.mockRestore() }
 })
 
 it('creates, switches, pauses, archives, restores, exports/imports and removes isolated workspaces', async () => {
@@ -49,6 +62,9 @@ it('creates, switches, pauses, archives, restores, exports/imports and removes i
 })
 
 it('runs the idempotent operator-only Chat Intake conversation flow', async () => {
+  const notAllowed = await h.api('PUT', 'intake/config', { operatorId: 'local-operator' })
+  expect(notAllowed.body).toMatchObject({ operatorId: 'local-operator', allowed: false })
+  expect(h.runtime.store.settings().policy.sources['chat-intake']?.allowed ?? []).toEqual([])
   const config = await h.api('PUT', 'intake/config', { operatorId: 'local-operator', allowOperator: true })
   expect(config.body).toMatchObject({ operatorId: 'local-operator', allowed: true })
   const session = (await h.api('POST', 'intake/sessions')).body as { id: string }
@@ -62,11 +78,21 @@ it('runs the idempotent operator-only Chat Intake conversation flow', async () =
   expect(duplicate.body).toEqual({ ...confirmed.body, status: 'duplicate' })
   const triggerId = (confirmed.body as { triggerId: string }).triggerId
   expect(h.runtime.store.triggers.get(triggerId)?.source).toBe('chat-intake')
-  expect((await h.api('GET', 'intake')).body).toMatchObject({ operatorId: 'local-operator', allowed: true })
+  expect(h.runtime.store.triggers.get(triggerId)?.channel).toEqual({ source: 'chat-intake', thread: `chat-intake:${session.id}`,
+    address: { sessionId: session.id } })
+  await h.runtime.sources.send({ id: 'intake-out-1', channel: { source: 'chat-intake', thread: `chat-intake:${session.id}`,
+    address: { sessionId: session.id } }, text: 'reply', kind: 'notice' }, h.runtime.commands)
+  expect((await h.api('GET', 'intake')).body).toMatchObject({ operatorId: 'local-operator', registered: true, allowed: true,
+    outbox: [expect.objectContaining({ id: 'intake-out-1' })] })
 })
 
 it('submits manual non-code domain requests and stores outbound channel messages', async () => {
-  const response = await h.api('POST', 'manual/triggers', { text: '整理本周学习笔记', actorId: 'alice', allowActor: true })
+  const unconfigured = await h.api('PUT', 'manual/config', { actorId: 'bob' })
+  expect(unconfigured.body).toMatchObject({ actorId: 'bob', allowed: false })
+  expect(h.runtime.store.settings().policy.sources.manual?.allowed.some(entry => entry.id === 'bob') ?? false).toBe(false)
+  await h.api('PUT', 'manual/config', { actorId: 'alice', allowActor: true })
+  expect(h.runtime.store.settings().policy.sources.manual?.allowed.some(entry => entry.id === 'alice')).toBe(true)
+  const response = await h.api('POST', 'manual/triggers', { text: '整理本周学习笔记', actorId: 'alice' })
   expect(response.status).toBe(200)
   const triggerId = (response.body as { triggerId: string }).triggerId
   expect(['stored', 'duplicate']).toContain((response.body as { result: string }).result)
@@ -84,7 +110,12 @@ it('reports metrics, security audit, notifications, watchdog, cleanup, ops backu
     actor: { source: 'github', id: 'alice' }, human: true, addressed: 'mention', at: new Date().toISOString(), text: 'hello',
     meta: { kind: 'issue', number: 1 } })
   await h.runtime.idle()
-  expect((await h.api('GET', 'metrics')).body).toMatchObject({ quota: {} })
+  h.ctx.emit('session/event', { id: 'user-private' } as never,
+    { type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 80 } } } as never)
+  h.ctx.emit('session/event', { id: h.runtime.masterId } as never,
+    { type: 'assistant/message', data: { usage: { inputTokens: 7, outputTokens: 3 } } } as never)
+  expect(h.runtime.metrics.usageSummary()).toMatchObject({ inputTokens: 7, outputTokens: 3, requests: 1 })
+  expect((await h.api('GET', 'metrics')).body).toMatchObject({ quota: {}, usage: { inputTokens: 7, outputTokens: 3 } })
   expect((await h.api('PUT', 'metrics/quota', { globalMaxWorkers: 2, softLimit: true })).body).toMatchObject({ globalMaxWorkers: 2 })
   expect((await h.api('PUT', 'security/config', { untrustedMarking: false })).body).toMatchObject({ untrustedMarking: false })
   expect((await h.api('GET', 'security')).body).toMatchObject({ config: { untrustedMarking: false } })
@@ -114,16 +145,36 @@ it('enforces notification levels and deduplicates outbound messages with secret 
   const before = h.runtime.store.keys('').length
   h.runtime.outbox.send({ id: 'ack-suppressed', channel: { source: 'feishu', thread: 'feishu:oc_team:om_1', address: { chat: 'oc_team', root: 'om_1' } },
     text: 'will not send', kind: 'acknowledgement', purpose: 'acknowledgement', ticketId: 't1' })
-  expect(h.runtime.outbox.status('ack-suppressed')).toBeUndefined()
+  expect(h.runtime.outbox.status('ack-suppressed')).toBe('dropped')
+  expect(h.runtime.store.receipts.get('ack-suppressed')).toMatchObject({ dropped: { reason: 'notificationPolicy' } })
   expect(h.runtime.store.keys('').length).toBeGreaterThanOrEqual(before)
   h.runtime.outbox.send({ id: 'result-token', channel: { source: 'feishu', thread: 'feishu:oc_team:om_1', address: { chat: 'oc_team', root: 'om_1' } },
     text: 'done token=ghp_abcdefghijklmnopqrstuvwxyz0123456789', kind: 'reply', purpose: 'result', ticketId: 't1' })
   expect(h.runtime.store.receipts.get('result-token')?.text).toContain('[REDACTED]')
-  const history = (await h.api('GET', 'notifications')).body as { history: { messageId?: string; sent: boolean }[]; summary: { suppressed: number } }
-  expect(history.history.some(item => item.messageId === 'ack-suppressed' && !item.sent)).toBe(true)
+  const history = (await h.api('GET', 'notifications')).body as { history: { messageId?: string; sent: boolean; workspace?: string }[]; summary: { suppressed: number } }
+  expect(history.history.some(item => item.messageId === 'ack-suppressed' && !item.sent && item.workspace === 'default')).toBe(true)
   expect(history.summary.suppressed).toBeGreaterThanOrEqual(1)
   await h.runtime.sendReplies()
   const messages = (await h.api('GET', 'manual/messages')).body as unknown as unknown[]
   expect(messages).toEqual([])
+
+  await h.api('PUT', 'notifications/config', { workspaceLevels: { default: 'silent' } })
+  h.runtime.outbox.send({ id: 'workspace-silent', channel: { source: 'feishu', thread: 'feishu:oc_team:om_2', address: { chat: 'oc_team', root: 'om_2' } },
+    text: 'workspace policy suppressed', kind: 'reply', purpose: 'result', ticketId: 't1' })
+  expect(h.runtime.outbox.status('workspace-silent')).toBe('dropped')
+  expect(h.runtime.store.receipts.get('workspace-silent')).toMatchObject({ dropped: { reason: 'notificationPolicy' } })
+
+  await h.api('PUT', 'notifications/config', { defaultLevel: 'results', workspaceLevels: { default: 'all' },
+    quietHours: [{ start: '00:00', end: '00:00' }] })
+  const digestBefore = h.runtime.notifications.pendingDigest().length
+  h.runtime.outbox.send({ id: 'quiet-result', channel: { source: 'feishu', thread: 'feishu:oc_team:om_3', address: { chat: 'oc_team', root: 'om_3' } },
+    text: 'quiet result', kind: 'reply', purpose: 'result', ticketId: 't1' })
+  expect(h.runtime.notifications.pendingDigest()).toHaveLength(digestBefore + 1)
+  const notify = vi.spyOn(h.runtime.sessions, 'notify')
+  try {
+    await h.runtime.pump()
+    expect(h.runtime.notifications.pendingDigest()).toEqual([])
+    expect(notify.mock.calls.some(([name]) => name === 'notification-digest')).toBe(true)
+  } finally { notify.mockRestore() }
 })
 

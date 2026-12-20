@@ -148,6 +148,9 @@ describe('quiet hours and digest', () => {
       .toMatchObject({ send: false, reason: 'quiet-hours', mergedInto: 'digest' })
     expect(service.evaluate({ purpose: 'result', urgent: true }))
       .toMatchObject({ send: true, reason: 'urgent' })
+    expect(service.evaluate({ purpose: 'attention' })).toMatchObject({ send: true, reason: 'high-priority' })
+    expect(service.evaluate({ reportState: 'failed' })).toMatchObject({ send: true, reason: 'high-priority' })
+    expect(service.evaluate({ reportState: 'blocked' })).toMatchObject({ send: true, reason: 'high-priority' })
     expect(service.admit({ purpose: 'result', ticketId: 't1', summary: 'done' }))
       .toMatchObject({ send: false, reason: 'quiet-hours' })
     expect(service.pendingDigest()).toEqual([
@@ -157,6 +160,8 @@ describe('quiet hours and digest', () => {
     expect(batch.count).toBe(1)
     expect(batch.entries).toHaveLength(1)
     expect(service.pendingDigest()).toEqual([])
+    // High-priority attention reports are not queued for digest when they pass quiet hours.
+    expect(service.pendingDigest().some(entry => entry.category === 'attention')).toBe(false)
     // Silent mode suppresses without adding a digest entry.
     service.configure({ defaultLevel: 'silent' })
     expect(service.admit({ purpose: 'result' })).toMatchObject({ send: false, reason: 'silent' })

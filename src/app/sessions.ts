@@ -55,11 +55,17 @@ export interface SessionCreationContext {
  * Creates session `id` in `cwd` as a session-owned directory without registering a DSH Workspace.
  * Older DSH versions (or fixtures) whose `sessionController.create` rejects `cwd` fall back to registering a Workspace.
  */
+function unsupportedCwdError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /\b(cwd|working directory|workspace)\b/i.test(message)
+    && /(not support|unsupported|does not accept|not accept|unknown|unrecognized|unexpected|invalid)/i.test(message)
+}
 export async function createSessionInDirectory(ctx: SessionCreationContext, id: SessionId, cwd: string, agentPreset: string): Promise<void> {
   try {
     await ctx.sessionController.create({ sessionId: id, cwd, agentPreset })
-  } catch {
-    // Older DSH versions do not support creating a Session directly in a cwd; keep them working with a Workspace.
+  } catch (error) {
+    // Only older DSH versions that reject the `cwd` option fall back to registering a Workspace.
+    if (!unsupportedCwdError(error)) throw error
     const workspace = await ctx.workspaceRegistry.create(cwd)
     await ctx.sessionController.create({ sessionId: id, workspaceId: workspace.id, agentPreset })
   }

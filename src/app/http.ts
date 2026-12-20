@@ -81,6 +81,7 @@ export interface HttpHost {
   checkpointContext(reason?: string): ContextCheckpoint
   rolloverMasterSession(nextPhysicalId?: string): Promise<ContextRollover & { session: ContextSession }>
   intakeService(): ChatIntake
+  intakeOutbox(sessionId?: string): OutboundMessage[]
   configureIntake(input: { operatorId?: string; allowOperator?: boolean }): Promise<{ operatorId: string; allowed: boolean }>
   configureManual(input: { actorId: string; allowActor?: boolean }): Promise<{ actorId: string; allowed: boolean }>
   submitManual(input: { text: string; actorId: string; thread?: string; workspace?: string; url?: string; allowActor?: boolean }):
@@ -217,7 +218,7 @@ const CleanupPlanBody = z.object({ ticketIds: z.array(z.string().min(1)).optiona
 const CleanupRunBody = z.object({ dryRun: z.boolean().optional(), ticketIds: z.array(z.string().min(1)).optional() }).strict()
 const CleanupConfigBody = z.object({ retentionDays: z.number().nonnegative().optional(), scanOnStart: z.boolean().optional(),
   diskQuotaBytes: z.number().nonnegative().optional(), lowDiskPercent: z.number().min(0).max(100).optional(),
-  allowFailed: z.boolean().optional(), allowDirty: z.boolean().optional(), executionRoot: z.string().min(1).optional() }).strict()
+  allowFailed: z.boolean().optional() }).strict()
 const CleanupWorkspacesBody = z.object({ dryRun: z.boolean().optional() }).strict()
 const BackupBody = z.object({ label: z.string().trim().min(1).max(120).optional() }).strict()
 const RestoreBody = z.object({ dryRun: z.boolean().optional(), restoreDir: z.string().min(1).optional() }).strict()
@@ -318,7 +319,8 @@ function routes(runtime: HttpHost): Routes {
       const service = runtime.intakeService()
       const allowed = runtime.store.settings().policy.sources['chat-intake']?.allowed
         .some(entry => entry.id.toLowerCase() === service.operatorId.toLowerCase()) ?? false
-      return { operatorId: service.operatorId, registered: !!runtime.sources.kind('chat-intake'), allowed, sessions: service.sessions() }
+      return { operatorId: service.operatorId, registered: !!runtime.sources.kind('chat-intake'), allowed, sessions: service.sessions(),
+        outbox: runtime.intakeOutbox() }
     },
     'PUT intake/config': async input => runtime.configureIntake(IntakeConfigBody.parse(await input.body())),
     'POST intake/sessions': () => runtime.intakeService().createSession(),

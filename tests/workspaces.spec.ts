@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { WorkspaceManager, type WorkspaceExport } from '../src/app/workspaces.ts'
@@ -136,6 +136,35 @@ describe('WorkspaceManager lifecycle', () => {
     expect(manager.get(beta.id)).toBeUndefined()
     expect(existsSync(beta.stateDir)).toBe(true)
     expect(() => manager.remove('missing')).toThrow('Unknown workspace')
+  })
+})
+
+describe('WorkspaceManager active fallback and normalization', () => {
+  it('falls back to default while the active workspace is paused and normalizes persisted workspace paths', () => {
+    const root = tempDir()
+    const registryPath = join(root, 'workspaces.json')
+    writeFileSync(registryPath, JSON.stringify({
+      version: 1,
+      activeId: 'alpha',
+      workspaces: [
+        { id: 'default', name: 'Default', status: 'active', stateDir: '/tmp/escape', createdAt: NOW, updatedAt: NOW },
+        { id: 'alpha', name: 'Alpha', status: 'paused', stateDir: '/tmp/escape-alpha', createdAt: NOW, updatedAt: NOW },
+      ],
+    }))
+    const reopened = new WorkspaceManager({ stateDir: root, now: () => NOW })
+    expect(reopened.active().id).toBe('default')
+    expect(reopened.get('default')?.stateDir).toBe(resolve(root))
+    expect(reopened.get('alpha')?.stateDir).toBe(join(resolve(root), 'workspaces', 'alpha'))
+    const persisted = JSON.parse(readFileSync(registryPath, 'utf8')) as { activeId: string; workspaces: { id: string; stateDir: string }[] }
+    expect(persisted.activeId).toBe('default')
+    expect(persisted.workspaces.find(item => item.id === 'alpha')?.stateDir).toBe(join(resolve(root), 'workspaces', 'alpha'))
+
+    const manager = new WorkspaceManager({ stateDir: tempDir(), now: () => NOW })
+    const alpha = manager.create({ name: 'Alpha' })
+    manager.switch(alpha.id)
+    expect(manager.active().id).toBe(alpha.id)
+    manager.pause(alpha.id)
+    expect(manager.active().id).toBe('default')
   })
 })
 

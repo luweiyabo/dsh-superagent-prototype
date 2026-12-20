@@ -1,6 +1,6 @@
 /** Deployment operations: diagnostics, consistent SQLite backups, verification, isolated restore, and upgrade checks. */
 import { accessSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, tooOld } from './migration.ts'
 import type { KVLike } from './metrics.ts'
@@ -139,6 +139,17 @@ function fileSize(path: string): number {
   } catch {
     return 0
   }
+}
+
+/** Accepts only a plain file name that stays inside the backup directory. */
+function safeName(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value !== '.' && value !== '..'
+    && !value.includes('/') && !value.includes('\\') && basename(value) === value
+}
+
+function insideDirectory(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate))
+  return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
 function escapeSql(value: string): string {
@@ -364,11 +375,12 @@ export class OpsService {
       const raw: unknown = JSON.parse(readFileSync(join(path, 'manifest.json'), 'utf8'))
       if (!isObject(raw)) return undefined
       const manifest = raw as Partial<BackupManifest>
-      if (manifest.version !== 1 || typeof manifest.database !== 'string' || typeof manifest.createdAt !== 'string') return undefined
+      if (manifest.version !== 1 || !safeName(manifest.database) || typeof manifest.createdAt !== 'string') return undefined
+      if (manifest.wal !== undefined && !safeName(manifest.wal)) return undefined
+      if (manifest.stateFiles !== undefined
+        && (!Array.isArray(manifest.stateFiles) || manifest.stateFiles.some(item => !safeName(item)))) return undefined
       const bytes = typeof manifest.bytes === 'number' && Number.isFinite(manifest.bytes) ? manifest.bytes : backupPayloadBytes(path, manifest)
-      const stateFiles = Array.isArray(manifest.stateFiles)
-        ? manifest.stateFiles.filter((item): item is string => typeof item === 'string')
-        : undefined
+      const stateFiles = Array.isArray(manifest.stateFiles) && manifest.stateFiles.length ? manifest.stateFiles : undefined
       return {
         id,
         ...(typeof manifest.label === 'string' ? { label: manifest.label } : {}),
@@ -583,9 +595,26 @@ export class OpsService {
     const verification = this.verifyBackup(id)
     if (!verification.ok) return { restored: false, checks: verification.checks }
     const record = this.readBackup(id)!
-    const targetDir = options.restoreDir
-      ? (isAbsolute(options.restoreDir) ? options.restoreDir : join(this.stateDir, options.restoreDir))
-      : join(this.stateDir, 'restore', id)
+    const restoreRoot = join(resolve(this.stateDir), 'restore')
+    let targetDir: string
+    if (options.restoreDir !== undefined) {
+      if (!options.restoreDir.trim() || options.restoreDir.includes('\0')) {
+        return { restored: false, checks: [...verification.checks, { id: 'restore', state: 'error', detail: 'Invalid restore directory' }] }
+      }
+      targetDir = isAbsolute(options.restoreDir) ? resolve(options.restoreDir) : resolve(restoreRoot, options.restoreDir)
+      if (!insideDirectory(restoreRoot, targetDir)) {
+        return { restored: false, checks: [...verification.checks, { id: 'restore', state: 'error',
+          detail: `Restore directory must be inside ${restoreRoot}` }] }
+      }
+    } else {
+      targetDir = join(restoreRoot, id)
+    }
+    const liveDatabase = resolve(this.databasePath)
+    if (resolve(targetDir) === liveDatabase || resolve(targetDir) === resolve(this.stateDir)
+      || insideDirectory(targetDir, liveDatabase)) {
+      return { restored: false, checks: [...verification.checks, { id: 'restore', state: 'error',
+        detail: 'Restore directory must not overlap the live state or database' }] }
+    }
     const checks = [...verification.checks]
     if (dryRun) {
       checks.push({ id: 'restore', state: 'ok', detail: `Dry run: backup ${id} would be restored to ${targetDir}` })

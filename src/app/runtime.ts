@@ -131,7 +131,8 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     this.restart = restart
     // Resolve the active Superagent Workspace; its isolated stateDir holds this runtime's database and execution files.
-    const workspaces = this.workspaces = new WorkspaceManager({ stateDir: inputMachine.stateDir })
+    const hostStateDir = inputMachine.stateDir
+    const workspaces = this.workspaces = new WorkspaceManager({ stateDir: hostStateDir })
     const activeWorkspace = workspaces.active()
     const machine: Machine = activeWorkspace.stateDir === inputMachine.stateDir ? inputMachine : { ...inputMachine, stateDir: activeWorkspace.stateDir }
     this.machine = machine
@@ -156,15 +157,18 @@ export class Runtime extends Service implements SourceHost {
       const security = this.security = new SecurityService({ kv: store })
       const metrics = this.metrics = new MetricsService({ kv: store })
       const notifications = this.notifications = new NotificationService({ kv: store })
-      // Record provider-reported token usage from DSH assistant messages, attributed to the Session and Ticket when known.
-      ctx.on('session/event', (session, event) => {
+      // Record provider-reported token usage from managed DSH Sessions only; non-orchestrator user Sessions are ignored.
+      const disposeUsage = ctx.on('session/event', (session, event) => {
         if (event.type !== 'assistant/message' || !event.data.usage) return
         const sessionId = String(session.id), ticketId = ticketOfSession(sessionId)
+        const managed = sessionId === runtime.masterId || sessionId === logicalMasterId || ticketId !== undefined
+        if (!managed) return
         try {
           metrics.recordUsage({ sessionId, ...(ticketId ? { ticketId } : {}), inputTokens: event.data.usage.inputTokens,
             outputTokens: event.data.usage.outputTokens, at: now() })
         } catch { /* Usage accounting must not break Session events. */ }
       })
+      if (typeof disposeUsage === 'function') this.disposers.push(disposeUsage)
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
@@ -174,6 +178,12 @@ export class Runtime extends Service implements SourceHost {
           .catch(() => { /* sync() records its failure in health. */ })
         return () => {}
       })
+      // Register built-in governance/non-code Source kinds at startup so persisted replies and policy rows resolve after restart.
+      sources.register(createChatIntakeKind(store))
+      sources.register(createManualKind({ kv: store }))
+      for (const name of [CHAT_INTAKE_SOURCE, MANUAL_SOURCE]) {
+        try { sources.healthEntries([name]).get(name)?.set({ state: 'ready', detail: `${name} ready`, at: now() }) } catch { /* best effort */ }
+      }
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
@@ -197,7 +207,7 @@ export class Runtime extends Service implements SourceHost {
           const base = store.settings().executor.maxWorkers
           const quota = metrics.quotaConfig()
           const workspace = workspaces.active().id
-          const workspaceLimit = quota?.workspaceQuotas?.[workspace]?.maxWorkers
+          const workspaceLimit = quota?.workspaceQuotas?.[workspace]?.maxWorkers ?? workspaces.get(workspace)?.maxWorkers
           return Math.min(base, quota?.globalMaxWorkers ?? base, workspaceLimit ?? base)
         } })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
@@ -205,7 +215,8 @@ export class Runtime extends Service implements SourceHost {
         deliver: (id, text) => sessions.prompt(runtime.masterId, id, text, 'steer'), governor,
         candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
-        notification: notifications, metrics, redact: text => security.redact(text) })
+        notification: notifications, metrics, workspace: () => workspaces.active().id,
+        redact: text => security.config().redactLogs ? security.redact(text) : text })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
@@ -225,13 +236,28 @@ export class Runtime extends Service implements SourceHost {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
             for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
           }
-          if (event.type === 'ticket.ended') {
-            void archiveWorkerDshSession(ctx as never, workerSessionId(event.data.ticketId)).catch(() => {})
-          }
+          if (event.type === 'ticket.ended') runtime.scheduleWorkerArchive(event.data.ticketId)
         } })
       const watchdog = this.watchdog = new WatchdogService({ store: store as never,
-        requestStatus: ticketId => runtime.engine.requestStatus(ticketId),
-        audit: event => { try { security.audit({ action: event.action, subject: event.subject, outcome: 'ok', detail: event.detail }) } catch { /* best effort */ } } })
+        requestStatus: ticketId => {
+          if (runtime.engine.requestStatus(ticketId)) return true
+          const sessionId = workerSessionId(ticketId)
+          const agent = ctx.agents.get(sessionId as SessionId)
+          if (!agent || agent.status !== 'running') return false
+          void sessions.prompt(sessionId, `watchdog:${ticketId}:${now()}`, 'Status check from watchdog: report current progress or blocker.', 'steer').catch(() => {})
+          return true
+        },
+        pauseTicket: (ticketId, reason) => { try { runtime.engine.stopTicket(ticketId, reason) } catch { /* best effort */ } },
+        audit: event => {
+          try {
+            const detail = event.detail as { action?: string; ticketId?: string } | undefined
+            security.audit({ action: event.action, subject: event.subject, outcome: 'ok', detail: event.detail })
+            if (event.action === 'watchdog.action.after' && detail?.action === 'notify_person') {
+              sessions.notify(`watchdog:${String(event.subject ?? 'finding')}:${now()}`, { watchdog: detail },
+                `Watchdog attention needed for ${String(event.subject ?? 'orchestrator')}`)
+            }
+          } catch { /* best effort */ }
+        } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       let lastWatchdogScan = 0
@@ -247,14 +273,26 @@ export class Runtime extends Service implements SourceHost {
             metrics.gauge('tickets.open', store.tickets.open().length)
             metrics.gauge('watchdog.findings', findings.length)
             metrics.gauge('context.usageRatio', snapshot.usageRatio)
-            if (snapshot.compactRecommended) runtime.contextGovernor.checkpoint(runtime.contextSnapshotInput(), 'budget-threshold')
+            if (snapshot.compactRecommended) {
+              const checkpoint = runtime.contextGovernor.checkpoint(runtime.contextSnapshotInput(), 'budget-threshold')
+              sessions.notify('context-compact', { checkpoint_id: checkpoint.id, snapshot: { epoch: checkpoint.snapshot.epoch,
+                estimated_tokens: checkpoint.snapshot.estimatedTokens, budget_tokens: checkpoint.snapshot.budgetTokens,
+                active_tickets: checkpoint.snapshot.activeTickets.length, human_constraints: checkpoint.snapshot.humanConstraints } },
+                `Router context checkpoint ${checkpoint.id} reached compaction threshold`)
+            }
+            const digest = notifications.pendingDigest()
+            if (digest.length) {
+              const batch = notifications.flushDigest()
+              sessions.notify('notification-digest', { digest: batch }, `Notification digest: ${batch.count} suppressed notification(s)`)
+            }
             if (findings.length) security.audit({ action: 'watchdog.scan', outcome: 'ok', detail: { findings: findings.map(item => item.id) } })
           } catch { /* Watchdog and context governance must not break passes. */ }
         }
       }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
-      this.ops = new OpsService({ stateDir: machine.stateDir, store: { db: store.db }, kv: store })
+      this.ops = new OpsService({ stateDir: hostStateDir, databasePath: join(machine.stateDir, 'orchestrator.sqlite'),
+        store: { db: store.db }, kv: store })
       this.cleanup = new CleanupService({ store: store as never, stateDir: machine.stateDir,
         get executionRoot() { return runtime.executionRoot() } })
       this.sessionView = new SessionViewService({ store: { tickets: store.tickets, get: store.get.bind(store) } as never,
@@ -303,8 +341,11 @@ export class Runtime extends Service implements SourceHost {
     const settings = this.store.settings()
     const open = this.store.tickets.open()
     const activeThreads = this.store.threads.active().filter(thread => thread.evaluating)
+    const markUntrusted = this.security.config().untrustedMarking
     const humanConstraints = open.flatMap(ticket => ticket.inputs
-      .flatMap(input => input.kind === 'note' && input.text ? [`ticket ${ticket.id}: ${input.text}`] : []))
+      .flatMap(input => input.kind === 'note' && input.text
+        ? [markUntrusted ? this.security.markUntrusted('ticket-note', `ticket ${ticket.id}: ${input.text}`) : `ticket ${ticket.id}: ${input.text}`]
+        : []))
     return {
       openTickets: open.map(ticket => ({ id: ticket.id, title: ticket.title, stage: ticketStage(ticket).stage, updatedAt: ticket.updatedAt,
         ...ticket.attention ? { attention: ticket.attention.question } : {} })),
@@ -323,10 +364,31 @@ export class Runtime extends Service implements SourceHost {
   checkpointContext(reason = 'manual'): ContextCheckpoint { return this.contextGovernor.checkpoint(this.contextSnapshotInput(), reason) }
   /** Rotates the physical main Session while preserving the logical Router identity and restores it from the current snapshot. */
   async rolloverMasterSession(nextPhysicalId?: string): Promise<ContextRollover & { session: ContextSession }> {
-    this.checkpointContext('pre-rollover')
+    const before = this.contextGovernor.session()
+    const expected = `${before.logicalMasterId}-e${before.epoch + 1}`
+    if (nextPhysicalId !== undefined && nextPhysicalId !== expected) {
+      throw new Error(`nextPhysicalId must be ${expected}`)
+    }
+    const checkpoint = this.checkpointContext('pre-rollover')
     const result = this.contextGovernor.rollover(nextPhysicalId)
     const session = this.contextGovernor.session()
-    await this.sessions.ensure(session.physicalSessionId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    try {
+      await this.sessions.ensure(session.physicalSessionId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+      const restored = this.contextGovernor.latestSnapshot() ?? checkpoint.snapshot
+      await this.sessions.prompt(session.physicalSessionId, key('rollover-context', session.physicalSessionId, String(session.epoch)),
+        JSON.stringify({ kind: 'router_context_restored', checkpoint_id: checkpoint.id, snapshot: { epoch: restored.epoch,
+          policy_version: restored.policyVersion, active_tickets: restored.activeTickets, pending_questions: restored.pendingQuestions,
+          human_constraints: restored.humanConstraints, recent_events: restored.recentEvents, references: restored.references } }), 'queue')
+    } catch (error) {
+      this.contextGovernor.restoreSession(before)
+      throw error
+    }
+    try {
+      const old = this.ctx.agents.get(result.from as SessionId)
+      old?.cancel({ kind: 'user' }, { keepInbox: true })
+      const registry = (this.ctx as unknown as { workspaceRegistry?: { archiveSession?: (id: string, options?: { stopActivity?: boolean }) => Promise<void> } }).workspaceRegistry
+      if (registry?.archiveSession) await registry.archiveSession(result.from, { stopActivity: true }).catch(() => {})
+    } catch { /* Best-effort retirement of the previous physical Session. */ }
     try { this.security.audit({ action: 'context.rollover', subject: session.logicalMasterId, outcome: 'ok', detail: result }) } catch { /* best effort */ }
     return { ...result, session }
   }
@@ -359,7 +421,9 @@ export class Runtime extends Service implements SourceHost {
     const operatorId = (input.operatorId?.trim() || (typeof current?.operatorId === 'string' ? current.operatorId : '') || 'local-operator')
     await this.settings.save(`source:${CHAT_INTAKE_SOURCE}`, { enabled: true, config: { ...(current ?? {}), operatorId } },
       this.store.blockRevision(`source:${CHAT_INTAKE_SOURCE}`), 'panel')
-    const allowed = input.allowOperator === false ? false : await this.ensurePolicyAllowed(CHAT_INTAKE_SOURCE, operatorId)
+    if (input.allowOperator === true) await this.ensurePolicyAllowed(CHAT_INTAKE_SOURCE, operatorId)
+    const allowed = this.store.settings().policy.sources[CHAT_INTAKE_SOURCE]?.allowed
+      .some(entry => entry.id.toLowerCase() === operatorId.toLowerCase()) === true
     try { this.security.audit({ action: 'intake.configure', subject: operatorId, outcome: 'ok', detail: { allowed } }) } catch { /* best effort */ }
     return { operatorId, allowed }
   }
@@ -373,8 +437,9 @@ export class Runtime extends Service implements SourceHost {
     this.ensureManualRegistered()
     const actorId = input.actorId.trim()
     if (!actorId) throw new Error('actorId must not be empty')
-    const allowed = input.allowActor === false ? this.store.settings().policy.sources[MANUAL_SOURCE]?.allowed
-      .some(entry => entry.id.toLowerCase() === actorId.toLowerCase()) === true : await this.ensurePolicyAllowed(MANUAL_SOURCE, actorId)
+    const configured = () => this.store.settings().policy.sources[MANUAL_SOURCE]?.allowed
+      .some(entry => entry.id.toLowerCase() === actorId.toLowerCase()) === true
+    const allowed = input.allowActor === true ? await this.ensurePolicyAllowed(MANUAL_SOURCE, actorId) : configured()
     try { this.security.audit({ action: 'manual.configure', subject: actorId, outcome: 'ok', detail: { allowed } }) } catch { /* best effort */ }
     return { actorId, allowed }
   }
@@ -382,7 +447,7 @@ export class Runtime extends Service implements SourceHost {
   async submitManual(input: { text: string; actorId: string; thread?: string; workspace?: string; url?: string; allowActor?: boolean }):
     Promise<{ triggerId: string; result: ReceiveResult }> {
     this.ensureManualRegistered()
-    if (input.allowActor !== false) await this.configureManual({ actorId: input.actorId, allowActor: true })
+    if (input.allowActor === true) await this.configureManual({ actorId: input.actorId, allowActor: true })
     const trigger = manualTrigger({ text: input.text, actorId: input.actorId, ...(input.thread ? { thread: input.thread } : {}),
       ...(input.workspace ? { workspace: input.workspace } : {}), ...(input.url ? { url: input.url } : {}) })
     const result = this.passes.receive(trigger)
@@ -394,6 +459,15 @@ export class Runtime extends Service implements SourceHost {
   manualMessages(): OutboundMessage[] {
     return this.store.keys('manual:outbound:').flatMap(name => { const item = this.store.get<OutboundMessage>(name); return item ? [item] : [] })
   }
+  /** Outbound replies stored by the Chat Intake channel, optionally filtered to one intake session. */
+  intakeOutbox(sessionId?: string): OutboundMessage[] {
+    return this.store.keys('intake-outbox:').flatMap(name => {
+      const item = this.store.get<OutboundMessage>(name)
+      if (!item) return []
+      if (sessionId && item.channel.thread !== `chat-intake:${sessionId}` && item.channel.address.sessionId !== sessionId) return []
+      return [item]
+    })
+  }
   /** Switches the active Superagent Workspace and schedules a plugin restart so its isolated state is loaded. */
   switchWorkspace(id: string): { workspace: WorkspaceRecord; restarting: true } {
     const workspace = this.workspaces.switch(id)
@@ -401,16 +475,29 @@ export class Runtime extends Service implements SourceHost {
     setTimeout(this.restart, 0)
     return { workspace, restarting: true }
   }
-  /** Applies a workspace lifecycle action, restarting when the active workspace is archived. */
+  /** Applies a workspace lifecycle action, restarting when the active workspace is paused or archived. */
   workspaceAction(id: string, action: 'pause' | 'resume' | 'archive' | 'restore'):
     { workspace: WorkspaceRecord; restarting: boolean } {
     const wasActive = this.workspaces.active().id === id
     const workspace = action === 'pause' ? this.workspaces.pause(id) : action === 'resume' ? this.workspaces.resume(id)
       : action === 'archive' ? this.workspaces.archive(id) : this.workspaces.restore(id)
-    const restarting = wasActive && action === 'archive'
+    const restarting = wasActive && (action === 'archive' || action === 'pause')
     if (restarting) setTimeout(this.restart, 0)
     try { this.security.audit({ action: `workspace.${action}`, subject: id, outcome: 'ok' }) } catch { /* best effort */ }
     return { workspace, restarting }
+  }
+  /** Archives an ended ticket's worker Session after executor stop has settled, retrying briefly while it is active. */
+  private scheduleWorkerArchive(ticketId: string): void {
+    const sessionId = workerSessionId(ticketId)
+    const attempt = async (remaining: number): Promise<void> => {
+      const agent = this.ctx.agents.get(sessionId as SessionId)
+      if (agent && agent.status !== 'idle' && remaining > 0) {
+        await new Promise<void>(resolve => { const timer = setTimeout(resolve, 50); timer.unref?.() })
+        return attempt(remaining - 1)
+      }
+      await archiveWorkerDshSession(this.ctx as never, sessionId).catch(() => {})
+    }
+    queueMicrotask(() => { void attempt(5).catch(() => {}) })
   }
   /** Effective execution directory root for Worker directories and DSH workspace guards. */
   executionRoot(): string { return this.store.settings().executor.directory || join(this.machine.stateDir, 'work') }
@@ -437,6 +524,8 @@ export class Runtime extends Service implements SourceHost {
     }
     this.sessions.install()
     this.executor.install()
+    // Reconcile candidate admission slots left by a crash; pending assessment effects re-admit themselves.
+    for (const evalId of this.contextGovernor.pendingCandidates()) this.contextGovernor.releaseCandidate(evalId)
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
@@ -461,7 +550,8 @@ export class Runtime extends Service implements SourceHost {
       githubDiagnostics: this.githubDiagnostics,
       contextSnapshotInput: () => runtime.contextSnapshotInput(), snapshotContext: () => runtime.snapshotContext(),
       checkpointContext: reason => runtime.checkpointContext(reason), rolloverMasterSession: next => runtime.rolloverMasterSession(next),
-      intakeService: () => runtime.intakeService(), configureIntake: input => runtime.configureIntake(input),
+      intakeService: () => runtime.intakeService(), intakeOutbox: sessionId => runtime.intakeOutbox(sessionId),
+      configureIntake: input => runtime.configureIntake(input),
       configureManual: input => runtime.configureManual(input), submitManual: input => runtime.submitManual(input),
       manualMessages: () => runtime.manualMessages(), switchWorkspace: id => runtime.switchWorkspace(id),
       workspaceAction: (id, action) => runtime.workspaceAction(id, action), cleanupWorkerWorkspaces: dryRun => runtime.cleanupWorkerWorkspaces(dryRun) }

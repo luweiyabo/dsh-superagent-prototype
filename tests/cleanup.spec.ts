@@ -1,6 +1,6 @@
 /** Tests for worker directory, worktree, branch, and DSH Workspace cleanup safety and reporting. */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -94,6 +94,12 @@ describe('configuration and planning', () => {
     expect(store.keys('cleanup:config')).toContain('cleanup:config')
     expect(new CleanupService({ store, stateDir }).config()).toMatchObject({ retentionDays: 7, lowDiskPercent: 15 })
     expect(() => service.configure({ retentionDays: -1 })).toThrow(RangeError)
+    expect(() => service.configure({ allowDirty: true })).toThrow('allowDirty is not allowed')
+    expect(() => service.configure({ executionRoot: '/tmp' })).toThrow('executionRoot is managed')
+    // Legacy persisted unsafe fields are ignored rather than re-enabling unsafe deletion.
+    store.set('cleanup:config', { allowDirty: true, executionRoot: '/', retentionDays: 3 })
+    expect(service.config()).toMatchObject({ retentionDays: 3, allowDirty: false })
+    expect(service.config()).not.toHaveProperty('executionRoot')
   })
 
   it('plans only ended tickets past retention, excluding open, running, and failed or blocked tickets by default', async () => {
@@ -233,6 +239,43 @@ describe('safe cleanup execution', () => {
     expect(run.deleted).toEqual([])
     expect(run.results[0]!.reasons.some(reason => reason.includes('outside the execution root'))).toBe(true)
     expect(existsSync(mainRepo)).toBe(true)
+  })
+
+  it('refuses the main repository root and directories containing it even inside the execution root', async () => {
+    const { workRoot, store, service } = setup()
+    const mainRepo = join(workRoot, 'main-repo')
+    initRepo(mainRepo)
+    store.tickets.save(makeTicket('ticket-main', mainRepo, { name: 'main-repo' }))
+    const rootRun = await service.run({ now: NOW, ticketIds: ['ticket-main'], dryRun: false })
+    expect(rootRun.deleted).toEqual([])
+    expect(rootRun.results[0]!.reasons.some(reason => reason.includes('main repository'))).toBe(true)
+    expect(existsSync(mainRepo)).toBe(true)
+
+    const parent = join(workRoot, 'parent-dir')
+    const nestedRepo = join(parent, 'main-repo')
+    mkdirSync(parent, { recursive: true })
+    initRepo(nestedRepo)
+    writeFileSync(join(parent, WORKTREE_METADATA_FILE), JSON.stringify({ repoRoot: nestedRepo, worktree: parent }))
+    store.tickets.save(makeTicket('ticket-parent', parent, { name: 'parent-dir' }))
+    const parentRun = await service.run({ now: NOW, ticketIds: ['ticket-parent'], dryRun: false })
+    expect(parentRun.deleted).toEqual([])
+    expect(parentRun.results[0]!.reasons.some(reason => reason.includes('main repository'))).toBe(true)
+    expect(existsSync(parent)).toBe(true)
+  })
+
+  it('refuses symlinked ticket directories whose real path escapes the execution root', async () => {
+    const { root, workRoot, store, service } = setup()
+    const outside = join(root, 'outside')
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, 'keep.txt'), 'keep')
+    const link = join(workRoot, 'linked')
+    symlinkSync(outside, link)
+    store.tickets.save(makeTicket('ticket-link', link, { name: 'linked' }))
+    const run = await service.run({ now: NOW, ticketIds: ['ticket-link'], dryRun: false })
+    expect(run.deleted).toEqual([])
+    expect(run.results[0]!.reasons.some(reason => reason.includes('outside the execution root'))).toBe(true)
+    expect(existsSync(outside)).toBe(true)
+    expect(existsSync(join(outside, 'keep.txt'))).toBe(true)
   })
 })
 

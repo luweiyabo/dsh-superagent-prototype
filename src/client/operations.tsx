@@ -82,6 +82,13 @@ export function OperationsModal({ open, onClose }: { open: boolean; onClose: () 
       setData(current => current ? { ...current, transcript, transcriptId: sessionId } : current)
     } catch (error) { notify(errorText(error)) }
   }
+  const openManagedSession = async (sessionId: string) => {
+    try {
+      const result = await call('GET sessions/:id/open', { id: sessionId })
+      if (result.kind === 'transcript') { await showTranscript(sessionId); return }
+      await openSession(sessionId)
+    } catch (error) { notify(errorText(error)) }
+  }
   return <Modal className="dt-operations-modal" open={open} onClose={onClose} title={t('operations')} description={t('operationsHint')}
     closeLabel={t('close')} footer={<Row>
       <Button variant="outline" onClick={() => { void load() }} disabled={busy}>{t('operationsRefresh')}</Button>
@@ -127,9 +134,9 @@ export function OperationsModal({ open, onClose }: { open: boolean; onClose: () 
           <div className="dt-row-title">{session.role === 'master' ? t('operationsMasterSession') : session.ticketId ?? session.id} · {session.state}</div>
           <div className="dt-row-meta">{session.id}{session.directory ? ` · ${session.directory}` : ''}</div>
           <Row>
-            {session.sessionAvailable && <Button variant="outline" size="sm" onClick={() => { void openSession(session.id).catch(error => notify(errorText(error))) }}>
+            <Button variant="outline" size="sm" onClick={() => { void openManagedSession(session.id) }}>
               {t('openSession')}
-            </Button>}
+            </Button>
             <Button variant="ghost" size="sm" onClick={() => { void showTranscript(session.id) }}>{t('operationsTranscript')}</Button>
           </Row>
         </div></li>)}</ul>
@@ -148,6 +155,7 @@ export function OperationsModal({ open, onClose }: { open: boolean; onClose: () 
             setData(current => current ? { ...current, cleanupReport: report } : current)
           }) }}>{t('operationsDryRun')}</Button>
           <Button variant="ghost" size="sm" onClick={() => { void run(async () => {
+            if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(t('operationsApplyConfirm'))) return
             const report = await call('POST cleanup/run', { body: { dryRun: false } })
             setData(current => current ? { ...current, cleanupReport: report } : current)
           }) }}>{t('operationsApply')}</Button>
@@ -186,14 +194,16 @@ export function OperationsModal({ open, onClose }: { open: boolean; onClose: () 
           </Button>
           <Button variant="ghost" size="sm" onClick={() => { void run(() => call('POST intake/sessions')) }}>{t('operationsNewIntake')}</Button>
         </Row>
-        <Json value={data.intake.sessions.slice(-5)} />
+        <Json value={{ sessions: data.intake.sessions.slice(-5), outbox: data.intake.outbox.slice(-5) }} />
       </Section>
       <Section title={t('operationsManual')}>
         <Row>
           <Input value={manualActor} onChange={event => setManualActor(event.target.value)} placeholder={t('operationsManualActor')} />
           <Input value={manualText} onChange={event => setManualText(event.target.value)} placeholder={t('operationsManualText')} />
+          <Button variant="ghost" size="sm" disabled={!manualActor.trim()} onClick={() => { void run(() =>
+            call('PUT manual/config', { body: { actorId: manualActor, allowActor: true } })) }}>{t('operationsAllowActor')}</Button>
           <Button variant="outline" size="sm" disabled={!manualText.trim() || !manualActor.trim()} onClick={() => { void run(async () => {
-            await call('POST manual/triggers', { body: { text: manualText, actorId: manualActor, allowActor: true } }); setManualText('')
+            await call('POST manual/triggers', { body: { text: manualText, actorId: manualActor } }); setManualText('')
           }) }}>{t('operationsSubmit')}</Button>
         </Row>
         <Json value={data.manualMessages.slice(-10)} />

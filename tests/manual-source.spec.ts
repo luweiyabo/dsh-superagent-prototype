@@ -121,10 +121,12 @@ describe('manualTrigger', () => {
       .toEqual([{ source: 'manual', id: 'inbox' }])
     expect(manualTrigger({ ...input, url: 'https://example.test/task/1', meta: { priority: 'high' } }))
       .toMatchObject({ url: 'https://example.test/task/1', meta: { priority: 'high', workspace: 'ops' } })
-    // Repeated input without an explicit timestamp still produces the same deterministic ID.
+    // Separate submissions without an explicit timestamp remain distinct while explicit timestamps stay deterministic.
     const first = manualTrigger({ text: 'same', actorId: 'alice' })
     const second = manualTrigger({ text: 'same', actorId: 'alice' })
-    expect(second.id).toBe(first.id)
+    expect(second.id).not.toBe(first.id)
+    expect(manualTrigger({ text: 'same', actorId: 'alice', at: input.at }).id)
+      .toBe(manualTrigger({ text: 'same', actorId: 'alice', at: input.at }).id)
   })
 
   it('passes the Policy gate as explicit for allowed operators and rejects unlisted ones', () => {

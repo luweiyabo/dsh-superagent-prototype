@@ -378,11 +378,13 @@ export class MetricsService {
     const seq = (this.kv.get<number>(USAGE_SEQ) ?? 0) + 1
     this.kv.set(USAGE_SEQ, seq)
     this.kv.set(`${USAGE_PREFIX}${String(seq).padStart(12, '0')}`, record)
-    this.pruneUsage()
+    this.pruneUsage(seq)
     return { ...record }
   }
 
-  private pruneUsage(): void {
+  private pruneUsage(seq: number): void {
+    // Avoid scanning the whole usage index until the sequence has exceeded the record cap.
+    if (seq <= this.maxUsageRecords) return
     const keys = this.kv.keys(USAGE_PREFIX)
     if (keys.length <= this.maxUsageRecords) return
     const entries = keys.map(key => ({ key, at: this.kv.get<UsageRecord>(key)?.at ?? '' }))

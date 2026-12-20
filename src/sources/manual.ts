@@ -1,4 +1,5 @@
 /** Generic manual / non-code domain SourceKind example: direct human requests without GitHub or pull requests. */
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { KVLike } from '../app/notifications.ts'
 import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
@@ -49,7 +50,7 @@ export function manualTrigger(input: ManualTriggerInput): Trigger {
   const workspace = input.workspace?.trim()
   const threadId = input.thread?.trim() || workspace || 'inbox'
   const at = input.at ?? new Date().toISOString()
-  const id = key(MANUAL_SOURCE, threadId, input.actorId, input.at ?? '', input.text)
+  const id = key(MANUAL_SOURCE, threadId, input.actorId, input.at ?? `${at}:${randomUUID()}`, input.text)
   return {
     id,
     source: MANUAL_SOURCE,

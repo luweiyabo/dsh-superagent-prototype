@@ -235,10 +235,11 @@ export class SessionViewService {
    * @throws When persistence is unavailable, the Session cannot be opened, or reading fails.
    */
   async transcript(sessionId: string, options: { limit?: number } = {}): Promise<TranscriptView> {
-    const persistence = this.ctx.sessionPersistence
-    if (!persistence) throw new Error('Session persistence is not available')
     const master = this.resolveLogicalMaster()
     const isMaster = sessionId === this.masterId || sessionId === master.logicalMasterId || sessionId === master.physicalSessionId
+    if (!isMaster && !sessionId.startsWith('worker-')) throw new Error(`Session is not managed by dsh-superagent: ${sessionId}`)
+    const persistence = this.ctx.sessionPersistence
+    if (!persistence) throw new Error('Session persistence is not available')
     const ticketId = isMaster ? undefined : ticketOfSession(sessionId)
     const role: SessionSummary['role'] = isMaster ? 'master' : 'worker'
     const limit = options.limit === undefined ? 200 : Math.max(0, Math.floor(options.limit))
@@ -285,6 +286,10 @@ export class SessionViewService {
    * Sessions fall back to a read-only transcript instead of opening a DSH user Session.
    */
   async open(sessionId: string): Promise<OpenSessionResult> {
+    const master = this.resolveLogicalMaster()
+    const managed = sessionId === this.masterId || sessionId === master.logicalMasterId
+      || sessionId === master.physicalSessionId || sessionId.startsWith('worker-')
+    if (!managed) throw new Error(`Session is not managed by dsh-superagent: ${sessionId}`)
     const known = this.knownSessionIds
       ? this.knownSessionIds(sessionId)
       : !!this.getAgent(sessionId) || !!(await this.resolveAgent(sessionId))

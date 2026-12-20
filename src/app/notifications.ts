@@ -268,8 +268,8 @@ export class NotificationService {
   /**
    * Decides whether a notification should be sent under the current configuration without recording it.
    * Urgent notifications always send (even in silent mode and quiet hours); silent mode suppresses non-urgent ones.
-   * Quiet hours suppress non-urgent notifications and mark them for digest; high-priority attention notifications pass
-   * results/attention levels, while progress and acknowledgements stay suppressed below `all`.
+   * High-priority attention, failed, and blocked notifications also pass quiet hours and results/attention levels,
+   * while quiet hours suppress other non-urgent notifications and mark them for digest.
    */
   evaluate(input: NotificationInput): NotificationDecision {
     const config = this.config()
@@ -281,9 +281,9 @@ export class NotificationService {
       ({ send, reason, category, level, ...mergedInto ? { mergedInto } : {} })
     if (level === 'silent') return urgent ? decision(true, 'urgent') : decision(false, 'silent')
     if (urgent) return decision(true, 'urgent')
+    if (highPriority) return decision(true, 'high-priority')
     if (isQuietTime(this.clock(), config.quietHours)) return decision(false, 'quiet-hours', 'digest')
     if (level === 'all') return decision(true, 'level-all')
-    if (highPriority) return decision(true, 'high-priority')
     if (category === 'progress') return decision(false, 'progress-suppressed')
     if (category === 'acknowledgement') return decision(false, 'acknowledgement-suppressed')
     if (level === 'results' && (category === 'result' || category === 'answer')) return decision(true, 'level-results')

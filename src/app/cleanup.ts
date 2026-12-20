@@ -70,8 +70,11 @@ function normalizeCleanupConfig(config: CleanupConfig = {}): ResolvedCleanupConf
     && (typeof config.diskQuotaBytes !== 'number' || !Number.isFinite(config.diskQuotaBytes) || config.diskQuotaBytes < 0)) {
     throw new RangeError('diskQuotaBytes must be a non-negative finite number')
   }
-  if (config.executionRoot !== undefined && (typeof config.executionRoot !== 'string' || !config.executionRoot.trim())) {
-    throw new RangeError('executionRoot must be a non-empty path')
+  if (config.allowDirty === true) {
+    throw new RangeError('allowDirty is not allowed for automated cleanup; back up or clean dirty directories manually')
+  }
+  if (config.executionRoot !== undefined) {
+    throw new RangeError('executionRoot is managed by Execution settings and cannot be overridden in cleanup configuration')
   }
   return {
     retentionDays,
@@ -79,8 +82,7 @@ function normalizeCleanupConfig(config: CleanupConfig = {}): ResolvedCleanupConf
     ...(config.diskQuotaBytes !== undefined ? { diskQuotaBytes: config.diskQuotaBytes } : {}),
     lowDiskPercent,
     allowFailed: config.allowFailed ?? DEFAULT_CLEANUP_CONFIG.allowFailed,
-    allowDirty: config.allowDirty ?? DEFAULT_CLEANUP_CONFIG.allowDirty,
-    ...(config.executionRoot ? { executionRoot: config.executionRoot } : {}),
+    allowDirty: false,
   }
 }
 
@@ -102,8 +104,8 @@ function canonicalPathSync(path: string): string {
 }
 
 function isPathWithinSync(root: string, candidate: string): boolean {
-  return isStrictlyInside(resolve(root), resolve(candidate))
-    || isStrictlyInside(canonicalPathSync(root), canonicalPathSync(candidate))
+  try { return isStrictlyInside(realpathSync(root), realpathSync(candidate)) }
+  catch { return isStrictlyInside(resolve(root), resolve(candidate)) }
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -442,9 +444,8 @@ export function parseTicketWorktreeName(value: string | Pick<Ticket, 'execution'
   return candidate.directory ? parseTicketWorktreeName(candidate.directory) : undefined
 }
 
-function executionRootsFor(stateDir: string, config: ResolvedCleanupConfig, extra: readonly string[] = []): string[] {
+function executionRootsFor(stateDir: string, _config: ResolvedCleanupConfig, extra: readonly string[] = []): string[] {
   const roots = [join(resolve(stateDir), 'work')]
-  if (config.executionRoot) roots.push(resolve(config.executionRoot))
   for (const root of extra) roots.push(resolve(root))
   return [...new Set(roots)]
 }
@@ -617,9 +618,11 @@ export class CleanupService {
     this.initialConfig = host.config ?? {}
   }
 
-  /** Returns the current persisted configuration merged with defaults. */
+  /** Returns the current persisted configuration merged with defaults, ignoring legacy unsafe fields from older saves. */
   config(): ResolvedCleanupConfig {
-    const stored = this.host.store.get(CONFIG_KEY) ?? {}
+    const stored = { ...(this.host.store.get<CleanupConfig>(CONFIG_KEY) ?? {}) }
+    delete stored.allowDirty
+    delete stored.executionRoot
     return normalizeCleanupConfig({ ...this.initialConfig, ...stored })
   }
 
@@ -643,7 +646,7 @@ export class CleanupService {
   }
 
   private scanRoots(config: ResolvedCleanupConfig = this.config()): string[] {
-    return executionRootsFor(this.stateDir, config)
+    return this.allowedRoots(config)
   }
 
   private async outsideExecutionRoot(directory: string, config: ResolvedCleanupConfig): Promise<string | undefined> {
@@ -657,7 +660,7 @@ export class CleanupService {
 
   private async evaluateSafety(candidate: CleanupCandidate, ticket: Ticket | undefined, metadata: WorktreeMetadata | undefined,
     config: ResolvedCleanupConfig): Promise<DirectorySafety> {
-    const inspected = await inspectDirectorySafetyWith(candidate.directory, { allowDirty: config.allowDirty }, this.git)
+    const inspected = await inspectDirectorySafetyWith(candidate.directory, { allowDirty: false }, this.git)
     const reasons = [...inspected.reasons]
     if (ticket) {
       if (liveTicket(ticket)) reasons.push('Ticket is still open')
@@ -671,8 +674,11 @@ export class CleanupService {
     const rootReason = await this.outsideExecutionRoot(candidate.directory, config)
     if (rootReason) reasons.push(rootReason)
     const repoRoot = resolveRepoRoot(candidate.directory, metadata)
-    if (repoRoot && isStrictlyInside(resolve(candidate.directory), repoRoot)) {
-      reasons.push('Refusing to delete a directory that contains the main repository')
+    if (repoRoot) {
+      const directory = resolve(candidate.directory), repo = resolve(repoRoot)
+      if (directory === repo || isStrictlyInside(directory, repo)) {
+        reasons.push('Refusing to delete the main repository or a directory that contains it')
+      }
     }
     return { safe: reasons.length === 0, dirty: inspected.dirty, untracked: inspected.untracked, reasons: [...new Set(reasons)] }
   }
@@ -751,8 +757,9 @@ export class CleanupService {
       }
       candidates.push(...orphans)
     }
+    const diskConfig = this.host.executionRoot ? { ...config, executionRoot: this.host.executionRoot } : config
     return { dryRun: true, generatedAt: now.toISOString(), config, candidates, orphans, skipped,
-      disk: diskHealth(this.stateDir, config) }
+      disk: diskHealth(this.stateDir, diskConfig) }
   }
 
   /** Reports directories under the execution roots that no ticket references and that exceed the retention period. */
@@ -972,7 +979,9 @@ export async function cleanupWorkerDshWorkspaces(ctx: WorkerDshContext | undefin
   if (typeof registry.delete !== 'function') return []
   const removed: string[] = []
   for (const workspace of matching) {
-    for (const sessionId of workspace.sessionIds ?? []) await archiveWorkerDshSession(ctx, String(sessionId))
+    for (const sessionId of workspace.sessionIds ?? []) {
+      if (String(sessionId).startsWith('worker-')) await archiveWorkerDshSession(ctx, String(sessionId))
+    }
     try {
       const result = await registry.delete(workspace.id)
       if (result !== false) removed.push(String(workspace.id))

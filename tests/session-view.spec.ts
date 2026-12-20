@@ -293,6 +293,14 @@ describe('SessionViewService transcript', () => {
     await expect(noPersistence.transcript('master')).rejects.toThrow('Session persistence is not available')
   })
 
+  it('rejects transcripts for Sessions outside the managed master and worker Sessions', async () => {
+    const fake = fakePersistence({ 'user-private': [userEvent('secret')] })
+    const service = new SessionViewService({ store: storeOf([]), ctx: { sessionPersistence: fake.persistence }, masterId: 'master' })
+    await expect(service.transcript('user-private')).rejects.toThrow('not managed by dsh-superagent')
+    expect(fake.flush).not.toHaveBeenCalled()
+    expect(fake.open).not.toHaveBeenCalled()
+  })
+
   it('reads multiple pages until an empty page', async () => {
     const events = Array.from({ length: 3 }, (_, index) => userEvent(`p${index}`))
     const reads: number[] = []
@@ -347,5 +355,6 @@ describe('SessionViewService open', () => {
     await expect(resolved.open('worker-resolved')).resolves.toEqual({ kind: 'session', sessionId: 'worker-resolved' })
     await expect(resolved.open('worker-missing'))
       .resolves.toEqual({ kind: 'transcript', sessionId: 'worker-missing', reason: 'not-listed' })
+    await expect(resolved.open('user-private')).rejects.toThrow('not managed by dsh-superagent')
   })
 })

@@ -168,6 +168,18 @@ describe('backups and verification', () => {
     mkdirSync(malformed)
     writeFileSync(join(malformed, 'manifest.json'), '{not json')
     expect(ops.backups().map(record => record.id)).not.toContain('malformed-1')
+
+    for (const [id, manifest] of [
+      ['traversal-db', { database: '../escape.sqlite', createdAt: '2026-12-20T11:00:00.000Z', version: 1 }],
+      ['traversal-wal', { database: 'orchestrator.sqlite', wal: '../orchestrator.sqlite-wal', createdAt: '2026-12-20T11:00:00.000Z', version: 1 }],
+      ['traversal-state', { database: 'orchestrator.sqlite', stateFiles: ['../workspaces.json'], createdAt: '2026-12-20T11:00:00.000Z', version: 1 }],
+    ] as const) {
+      const directory = join(backupDir, id)
+      mkdirSync(directory)
+      writeFileSync(join(directory, 'manifest.json'), JSON.stringify(manifest))
+      expect(ops.verifyBackup(id).ok).toBe(false)
+      expect(ops.backups().map(record => record.id)).not.toContain(id)
+    }
   })
 })
 
@@ -186,7 +198,7 @@ describe('restore and upgrades', () => {
     expect(dry.checks.some(check => check.id === 'restore' && check.state === 'ok')).toBe(true)
     expect(existsSync(dry.path!)).toBe(false)
 
-    const target = join(directory, 'restored')
+    const target = join(stateDir, 'restore', 'restored')
     const restored = await ops.restoreBackup(backup.id, { dryRun: false, restoreDir: target })
     expect(restored.restored).toBe(true)
     expect(restored.path).toBe(target)
@@ -209,6 +221,11 @@ describe('restore and upgrades', () => {
     const failed = await ops.restoreBackup('missing', { dryRun: false })
     expect(failed.restored).toBe(false)
     expect(failed.checks.some(check => check.state === 'error')).toBe(true)
+    for (const restoreDir of ['..', '.', stateDir, join(directory, 'outside'), join(stateDir, 'orchestrator.sqlite')]) {
+      const rejected = await ops.restoreBackup(backup.id, { dryRun: false, restoreDir })
+      expect(rejected.restored).toBe(false)
+      expect(rejected.checks.some(check => check.id === 'restore' && check.state === 'error')).toBe(true)
+    }
   })
 
   it('checks schema versions against this build and the required schema', () => {
