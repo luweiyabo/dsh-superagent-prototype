@@ -27,6 +27,19 @@ import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
+import type { WorkspaceManager } from './workspaces.ts'
+import type { ContextCheckpoint, ContextGovernor, ContextRollover, ContextSession, ContextSnapshot, ContextSnapshotInput } from './context-governance.ts'
+import type { ChatIntake, IntakeConfirmResult, IntakeProposal, IntakeSession } from './intake.ts'
+import type { SecurityService } from './security.ts'
+import type { NotificationService } from './notifications.ts'
+import type { MetricsService } from './metrics.ts'
+import type { WatchdogAction, WatchdogService } from './watchdog.ts'
+import type { OpsService } from './ops.ts'
+import type { CleanupPlan, CleanupReport, CleanupService } from './cleanup.ts'
+import type { SessionViewService } from './session-view.ts'
+import type { GithubDiagnosticsService } from './github-diagnostics.ts'
+import type { OutboundMessage, ReceiveResult } from '../core/index.ts'
+import type { WorkspaceRecord, WorkspaceExport } from './workspaces.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -53,6 +66,29 @@ export interface HttpHost {
   checkSetup(): void
   requestPass(): void
   models(): Promise<ModelCatalog>
+  readonly workspaces: WorkspaceManager
+  readonly contextGovernor: ContextGovernor
+  readonly security: SecurityService
+  readonly notifications: NotificationService
+  readonly metrics: MetricsService
+  readonly watchdog: WatchdogService
+  readonly ops: OpsService
+  readonly cleanup: CleanupService
+  readonly sessionView: SessionViewService
+  readonly githubDiagnostics: GithubDiagnosticsService
+  contextSnapshotInput(): ContextSnapshotInput
+  snapshotContext(): ContextSnapshot
+  checkpointContext(reason?: string): ContextCheckpoint
+  rolloverMasterSession(nextPhysicalId?: string): Promise<ContextRollover & { session: ContextSession }>
+  intakeService(): ChatIntake
+  configureIntake(input: { operatorId?: string; allowOperator?: boolean }): Promise<{ operatorId: string; allowed: boolean }>
+  configureManual(input: { actorId: string; allowActor?: boolean }): Promise<{ actorId: string; allowed: boolean }>
+  submitManual(input: { text: string; actorId: string; thread?: string; workspace?: string; url?: string; allowActor?: boolean }):
+    Promise<{ triggerId: string; result: ReceiveResult }>
+  manualMessages(): OutboundMessage[]
+  switchWorkspace(id: string): { workspace: WorkspaceRecord; restarting: true }
+  workspaceAction(id: string, action: 'pause' | 'resume' | 'archive' | 'restore'): { workspace: WorkspaceRecord; restarting: boolean }
+  cleanupWorkerWorkspaces(dryRun: boolean): Promise<string[]>
 }
 /**
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
@@ -147,6 +183,49 @@ const PromptsQuery = z.object({ revision: count.optional(), offset: count.defaul
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+const EmptyBody = z.object({}).strict()
+const ContextCheckpointBody = z.object({ reason: z.string().trim().min(1).max(200).optional() }).strict()
+const ContextRolloverBody = z.object({ nextPhysicalId: z.string().trim().min(1).max(200).optional() }).strict()
+const WorkspaceCreateBody = z.object({ name: z.string().trim().min(1).max(120), id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/).optional(),
+  domain: z.string().trim().min(1).max(80).optional(), maxWorkers: z.number().int().min(1).max(64).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional() }).strict()
+const WorkspaceActionBody = z.object({ action: z.enum(['pause', 'resume', 'archive', 'restore']) }).strict()
+const WorkspaceImportBody = z.object({ data: z.unknown(), overwrite: z.boolean().optional() }).strict()
+const IntakeConfigBody = z.object({ operatorId: z.string().trim().min(1).max(200).optional(), allowOperator: z.boolean().optional() }).strict()
+const IntakeMessageBody = z.object({ text: z.string().trim().min(1).max(20000) }).strict()
+const IntakeProposeBody = z.object({ title: z.string().trim().min(1).max(200), summary: z.string().trim().min(1).max(4000),
+  scope: z.string().trim().min(1).max(1500).optional() }).strict()
+const IntakeConfirmBody = z.object({ token: z.string().trim().min(1) }).strict()
+const IntakeRejectBody = z.object({ reason: z.string().trim().min(1).max(500) }).strict()
+const SecurityConfigBody = z.object({ untrustedMarking: z.boolean().optional(), redactLogs: z.boolean().optional() }).strict()
+const NotificationConfigBody = z.object({ defaultLevel: z.enum(['all', 'results', 'attention', 'silent']).optional(),
+  workspaceLevels: z.record(z.string(), z.enum(['all', 'results', 'attention', 'silent'])).optional(),
+  sourceLevels: z.record(z.string(), z.enum(['all', 'results', 'attention', 'silent'])).optional(),
+  quietHours: z.array(z.object({ start: z.string(), end: z.string() })).optional(),
+  digestMinutes: z.number().nonnegative().optional() }).strict()
+const NotificationQuery = z.object({ limit: limit(100, 500) })
+const QuotaBody = z.object({ globalMaxWorkers: z.number().int().min(1).max(64).optional(),
+  workspaceQuotas: z.record(z.string(), z.object({ maxWorkers: z.number().int().min(1).max(64).optional(),
+    weight: z.number().positive().optional(), tokenBudget: z.number().nonnegative().optional() }).strict()).optional(),
+  budgetPeriod: z.enum(['day', 'task', 'workspace']).optional(), softLimit: z.boolean().optional() }).strict()
+const WatchdogConfigBody = z.object({ enabled: z.boolean().optional(), stallSeconds: z.number().nonnegative().optional(),
+  maxStepsWithoutReport: z.number().int().min(1).optional(), maxRepeatedFailures: z.number().int().min(1).optional(),
+  cooldownSeconds: z.number().nonnegative().optional(), scope: z.enum(['host', 'workspace']).optional() }).strict()
+const WatchdogActBody = z.object({ findingId: z.string().min(1), action: z.enum(['ask_status', 'pause', 'stop', 'notify_person', 'none']).optional() }).strict()
+const WatchdogAcknowledgeBody = z.object({ findingId: z.string().min(1) }).strict()
+const CleanupPlanBody = z.object({ ticketIds: z.array(z.string().min(1)).optional(), includeOrphans: z.boolean().optional() }).strict()
+const CleanupRunBody = z.object({ dryRun: z.boolean().optional(), ticketIds: z.array(z.string().min(1)).optional() }).strict()
+const CleanupConfigBody = z.object({ retentionDays: z.number().nonnegative().optional(), scanOnStart: z.boolean().optional(),
+  diskQuotaBytes: z.number().nonnegative().optional(), lowDiskPercent: z.number().min(0).max(100).optional(),
+  allowFailed: z.boolean().optional(), allowDirty: z.boolean().optional(), executionRoot: z.string().min(1).optional() }).strict()
+const CleanupWorkspacesBody = z.object({ dryRun: z.boolean().optional() }).strict()
+const BackupBody = z.object({ label: z.string().trim().min(1).max(120).optional() }).strict()
+const RestoreBody = z.object({ dryRun: z.boolean().optional(), restoreDir: z.string().min(1).optional() }).strict()
+const SessionTranscriptQuery = z.object({ limit: z.coerce.number().int().min(0).max(1000).optional() })
+const ManualTriggerBody = z.object({ text: z.string().trim().min(1).max(20000), actorId: z.string().trim().min(1).max(200),
+  thread: z.string().trim().min(1).max(200).optional(), workspace: z.string().trim().min(1).max(120).optional(),
+  url: z.string().url().optional(), allowActor: z.boolean().optional() }).strict()
+const ManualConfigBody = z.object({ actorId: z.string().trim().min(1).max(200), allowActor: z.boolean().optional() }).strict()
 
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
@@ -210,6 +289,104 @@ function routes(runtime: HttpHost): Routes {
       return savePrompts(runtime, request.config, request.baseRevision, 'panel')
     },
     'POST prompts/preview': async input => runtime.prompts.preview(await promptBody(input)),
+    'GET context': () => ({ snapshot: runtime.snapshotContext(), session: runtime.contextGovernor.session(),
+      checkpoints: runtime.contextGovernor.checkpoints(), pendingCandidates: runtime.contextGovernor.pendingCandidates() }),
+    'POST context/checkpoint': async input => runtime.checkpointContext(ContextCheckpointBody.parse(await input.body()).reason),
+    'POST context/rollover': async input => runtime.rolloverMasterSession(ContextRolloverBody.parse(await input.body()).nextPhysicalId),
+    'GET workspaces': () => ({ items: runtime.workspaces.list(), active: runtime.workspaces.active() }),
+    'POST workspaces': async input => {
+      const workspace = runtime.workspaces.create(WorkspaceCreateBody.parse(await input.body()))
+      try { runtime.security.audit({ action: 'workspace.create', subject: workspace.id, outcome: 'ok' }) } catch { /* best effort */ }
+      return workspace
+    },
+    'POST workspaces/:id/switch': ({ params }) => runtime.switchWorkspace(params.id),
+    'POST workspaces/:id/action': async input => runtime.workspaceAction(input.params.id,
+      WorkspaceActionBody.parse(await input.body()).action),
+    'POST workspaces/:id/export': ({ params }) => runtime.workspaces.exportWorkspace(params.id),
+    'POST workspaces/import': async input => {
+      const body = WorkspaceImportBody.parse(await input.body())
+      const workspace = runtime.workspaces.importWorkspace(body.data as WorkspaceExport, body.overwrite === undefined ? {} : { overwrite: body.overwrite })
+      try { runtime.security.audit({ action: 'workspace.import', subject: workspace.id, outcome: 'ok' }) } catch { /* best effort */ }
+      return workspace
+    },
+    'DELETE workspaces/:id': ({ params }) => {
+      const removed = runtime.workspaces.remove(params.id)
+      try { runtime.security.audit({ action: 'workspace.remove', subject: removed.id, outcome: 'ok' }) } catch { /* best effort */ }
+      return { removed }
+    },
+    'GET intake': () => {
+      const service = runtime.intakeService()
+      const allowed = runtime.store.settings().policy.sources['chat-intake']?.allowed
+        .some(entry => entry.id.toLowerCase() === service.operatorId.toLowerCase()) ?? false
+      return { operatorId: service.operatorId, registered: !!runtime.sources.kind('chat-intake'), allowed, sessions: service.sessions() }
+    },
+    'PUT intake/config': async input => runtime.configureIntake(IntakeConfigBody.parse(await input.body())),
+    'POST intake/sessions': () => runtime.intakeService().createSession(),
+    'GET intake/sessions/:id': ({ params }) => {
+      const session = runtime.intakeService().get(params.id)
+      if (!session) throw new RouteError(404, 'Intake session not found')
+      return session
+    },
+    'POST intake/sessions/:id/message': async input => runtime.intakeService().message(input.params.id,
+      IntakeMessageBody.parse(await input.body()).text),
+    'POST intake/sessions/:id/propose': async input => runtime.intakeService().propose(input.params.id,
+      IntakeProposeBody.parse(await input.body())),
+    'POST intake/sessions/:id/confirm': async input => runtime.intakeService().confirm(input.params.id,
+      IntakeConfirmBody.parse(await input.body()).token),
+    'POST intake/sessions/:id/reject': async input => runtime.intakeService().reject(input.params.id,
+      IntakeRejectBody.parse(await input.body()).reason),
+    'GET github/diagnostics': () => runtime.githubDiagnostics.check(),
+    'GET security': () => ({ config: runtime.security.config(), events: runtime.security.events({ limit: 200 }) }),
+    'PUT security/config': async input => {
+      const config = runtime.security.configure(SecurityConfigBody.parse(await input.body()))
+      try { runtime.security.audit({ action: 'security.configure', outcome: 'ok', detail: config }) } catch { /* best effort */ }
+      return config
+    },
+    'GET notifications': ({ query }) => ({ config: runtime.notifications.config(), summary: runtime.notifications.summary(),
+      history: runtime.notifications.history({ limit: NotificationQuery.parse(query).limit }),
+      pendingDigest: runtime.notifications.pendingDigest() }),
+    'PUT notifications/config': async input => runtime.notifications.configure(NotificationConfigBody.parse(await input.body())),
+    'GET metrics': () => ({ snapshot: runtime.metrics.snapshot(), usage: runtime.metrics.usageSummary(),
+      quota: runtime.metrics.quotaConfig() ?? {}, health: runtime.metrics.health() }),
+    'PUT metrics/quota': async input => runtime.metrics.quota(QuotaBody.parse(await input.body())),
+    'GET watchdog': () => ({ config: runtime.watchdog.config(), findings: runtime.watchdog.latest(), health: runtime.watchdog.health() }),
+    'POST watchdog/scan': () => ({ findings: runtime.watchdog.scan() }),
+    'PUT watchdog/config': async input => runtime.watchdog.configure(WatchdogConfigBody.parse(await input.body())),
+    'POST watchdog/act': async input => {
+      const body = WatchdogActBody.parse(await input.body())
+      const finding = runtime.watchdog.latest().find(item => item.id === body.findingId)
+      if (!finding) throw new RouteError(404, 'Watchdog finding not found')
+      return runtime.watchdog.act(finding, body.action)
+    },
+    'POST watchdog/acknowledge': async input => ({ acknowledged: runtime.watchdog.acknowledge(WatchdogAcknowledgeBody.parse(await input.body()).findingId) }),
+    'GET cleanup': async () => ({ config: runtime.cleanup.config(), plan: await runtime.cleanup.plan() }),
+    'POST cleanup/plan': async input => runtime.cleanup.plan(CleanupPlanBody.parse(await input.body())),
+    'POST cleanup/run': async input => {
+      const report = await runtime.cleanup.run(CleanupRunBody.parse(await input.body()))
+      try { runtime.security.audit({ action: 'cleanup.run', outcome: 'ok',
+        detail: { dryRun: report.dryRun, deleted: report.deleted.length } }) } catch { /* best effort */ }
+      return report
+    },
+    'PUT cleanup/config': async input => runtime.cleanup.configure(CleanupConfigBody.parse(await input.body())),
+    'POST cleanup/workspaces': async input => ({ ids: await runtime.cleanupWorkerWorkspaces(
+      CleanupWorkspacesBody.parse(await input.body()).dryRun ?? true) }),
+    'GET ops': () => runtime.ops.diagnostics(),
+    'POST ops/backup': async input => {
+      const record = runtime.ops.backup(BackupBody.parse(await input.body()).label)
+      try { runtime.security.audit({ action: 'ops.backup', subject: record.id, outcome: 'ok' }) } catch { /* best effort */ }
+      return record
+    },
+    'POST ops/backups/:id/verify': ({ params }) => runtime.ops.verifyBackup(params.id),
+    'POST ops/backups/:id/restore': async input => runtime.ops.restoreBackup(input.params.id,
+      RestoreBody.parse(await input.body())),
+    'GET ops/upgrade-check': () => runtime.ops.upgradeCheck(),
+    'GET sessions': () => runtime.sessionView.listSessions(),
+    'GET sessions/:id/transcript': ({ params, query }) => runtime.sessionView.transcript(params.id,
+      SessionTranscriptQuery.parse(query)),
+    'GET sessions/:id/open': ({ params }) => runtime.sessionView.open(params.id),
+    'POST manual/triggers': async input => runtime.submitManual(ManualTriggerBody.parse(await input.body())),
+    'PUT manual/config': async input => runtime.configureManual(ManualConfigBody.parse(await input.body())),
+    'GET manual/messages': () => runtime.manualMessages(),
   }
 }
 function decoded(segment: string): string {

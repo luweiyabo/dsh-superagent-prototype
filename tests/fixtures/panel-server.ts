@@ -290,7 +290,7 @@ const ticketOf = (id: string) =>
   [...server.tickets.open, ...server.person, ...server.tickets.ended].find(ticket => ticket.id === id) ?? server.ticketDetails[id]
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
-const ROUTES: { [K in keyof Api]: Route<K> } = {
+const ROUTES: { [K in keyof Api]?: Route<K> } = {
   'GET state': { answer: stateView },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
@@ -411,7 +411,8 @@ function match(method: string, segments: string[]) {
   return undefined
 }
 async function run<K extends keyof Api>(key: K, params: Record<string, string>, query: URLSearchParams, body: unknown): Promise<Answer<K>> {
-  const route: Route<K> = ROUTES[key]
+  const route: Route<K> | undefined = ROUTES[key]
+  if (!route) return refuse(404, 'Unknown operation') as Answer<K>
   const read: readonly string[] = route.query ?? []
   for (const name of query.keys()) if (!read.includes(name)) server.misuse.push(`${key} with the query parameter ${name}`)
   if ((body !== undefined) !== !!route.body) server.misuse.push(`${key} ${body === undefined ? 'without' : 'with'} a body`)

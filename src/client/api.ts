@@ -116,6 +116,7 @@ export function caller(messages: () => ApiMessages): Call {
   }
 }
 
+export type { ApiResponse } from '../app/api.ts'
 export type StateView = ApiResponse<'GET state'>
 export type SetupView = StateView['setup']
 export type SettingsView = ApiResponse<'GET settings'>

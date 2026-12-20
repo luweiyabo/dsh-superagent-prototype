@@ -4,6 +4,8 @@ import type { Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { FAILURES_BEFORE_ERROR, Later, type Effects } from './effects.ts'
+import type { MetricsService } from './metrics.ts'
+import type { NotificationService } from './notifications.ts'
 import type { Store } from './store.ts'
 
 export interface OutboxHost {
@@ -11,6 +13,12 @@ export interface OutboxHost {
   readonly effects: Pick<Effects, 'enqueue' | 'cancel' | 'handle' | 'idle'>
   readonly sources: Pick<SourceRegistry, 'instance' | 'channelAllowed' | 'send'>
   readonly commands: Commands
+  /** Optional notification policy; when absent every message is delivered as before. */
+  readonly notification?: Pick<NotificationService, 'admit'>
+  /** Optional metrics sink for notification/delivery counters. */
+  readonly metrics?: Pick<MetricsService, 'recordNotification'>
+  /** Optional redactor applied to outbound text before it is stored or sent. */
+  readonly redact?: (text: string) => string
   paused(): boolean
 }
 
@@ -24,9 +32,19 @@ export class Outbox implements OutboxPort {
     host.effects.handle('reply', (_payload, id) => this.deliver(id), { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
   }
   /** Record a message receipt and enqueue its delivery effect atomically; duplicate message IDs are ignored. */
-  send(message: OutboundMessage): void {
+  send(input: OutboundMessage): void {
+    const redacted = this.host.redact ? this.host.redact(input.text) : input.text
+    const message = redacted === input.text ? input
+      : Object.defineProperty({ ...input, text: redacted }, 'purpose', { value: input.purpose, enumerable: false, configurable: true }) as OutboundMessage
     // Validate IM reply length here; acknowledgements are already validated when decided.
     if (message.kind === 'reply' && message.channel.source === 'feishu') checkedImText(message.text)
+    if (this.host.notification) {
+      const decision = this.host.notification.admit({ source: message.channel.source, ticketId: message.ticketId,
+        messageId: message.id, kind: message.kind, ...(message.purpose ? { purpose: message.purpose } : {}) })
+      this.host.metrics?.recordNotification({ ...(message.ticketId ? { ticketId: message.ticketId } : {}),
+        source: message.channel.source, channel: message.channel.thread, kind: message.kind, deduped: decision.reason === 'duplicate' })
+      if (!decision.send) return
+    }
     const { store, effects } = this.host
     store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
   }

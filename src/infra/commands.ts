@@ -39,6 +39,82 @@ function ended(error: unknown): string {
   if (typeof code === 'number') return `exited with code ${code}`
   return typeof code === 'string' ? `could not run: ${code}` : 'failed'
 }
+/** Options controlling bounded retries and exponential backoff for `Commands.runWithRetry`. */
+export interface RetryOptions {
+  /** Maximum number of attempts, including the first one. Defaults to 3. */
+  attempts?: number
+  /** Delay before the first retry in milliseconds. Defaults to 5000. */
+  baseDelayMs?: number
+  /** Upper bound for any single backoff delay in milliseconds. Defaults to 300000. */
+  maxDelayMs?: number
+  /** Aborts retries and interrupts the backoff wait when aborted. */
+  signal?: AbortSignal
+  /** Called with the failed attempt number (1-based) and its error before waiting to retry. */
+  onRetry?: (attempt: number, error: unknown) => void
+  /** Decides whether an error may be retried; defaults to `isTransientCliError`. */
+  isRetryable?: (error: unknown) => boolean
+  /** Waits for `ms` milliseconds; tests may replace this to avoid real delays. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  /** Computes the delay after the failed 1-based attempt; overrides `baseDelayMs` and `maxDelayMs`. */
+  delayMs?: (attempt: number) => number
+}
+/** Returns the HTTP status or HTTP error code carried by an error, when it looks like a valid HTTP status. */
+function errorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const record = error as { status?: unknown; statusCode?: unknown; code?: unknown }
+  for (const value of [record.status, record.statusCode, record.code]) {
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599) return value
+  }
+  const message = error instanceof Error ? error.message : ''
+  const match = /\bHTTP\s*(\d{3})\b/i.exec(message)
+  return match ? Number(match[1]) : undefined
+}
+const TRANSIENT_NETWORK = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EPIPE|EPROTO|UND_ERR|(?:^|[^A-Za-z])(?:TLS|SSL)(?:[^A-Za-z]|$)|socket hang up|fetch failed|network error|timed out|timeout|temporary failure in name resolution|could not resolve host|connection reset|connection refused|certificate|self[-.]signed|handshake/i
+/**
+ * True when an error is transient and safe to retry: HTTP 429 or 5xx, network/DNS/TLS failures,
+ * and timeouts. Authentication, other 4xx responses, cancellations, and ordinary exit-code failures are not retried.
+ */
+export function isTransientCliError(error: unknown): boolean {
+  if (error instanceof Error && error.name === 'AbortError') return false
+  const status = errorStatus(error)
+  if (status !== undefined) {
+    if (status === 429 || status >= 500) return true
+    if (status >= 400 && status < 500) return false
+  }
+  const text = error instanceof Error
+    ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')} ${error.cause === undefined ? '' : String(error.cause)}`
+    : typeof error === 'string' ? error
+      : error && typeof error === 'object'
+        ? `${String((error as { message?: unknown }).message ?? '')} ${String((error as { code?: unknown }).code ?? '')} ${String((error as { stderr?: unknown }).stderr ?? '')}`
+        : String(error)
+  if (/rate.?limit|too many requests|abuse detection|secondary rate/i.test(text)) return true
+  return TRANSIENT_NETWORK.test(text)
+}
+/** Exponential backoff delay for a 1-based attempt number: base, base*2, base*4, ... capped at `maxMs`. */
+export function backoffDelay(attempt: number, baseMs = 5000, maxMs = 300_000): number {
+  const base = Number.isFinite(baseMs) ? Math.max(0, baseMs) : 5000
+  const cap = Number.isFinite(maxMs) ? Math.max(0, maxMs) : 300_000
+  const step = Number.isFinite(attempt) ? Math.max(0, Math.floor(attempt) - 1) : 0
+  const delay = base * 2 ** step
+  return Math.min(cap, Number.isFinite(delay) ? delay : cap)
+}
+/** Builds an AbortError for cancelled work, preserving an AbortError reason when one is provided. */
+function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error && signal.reason.name === 'AbortError') return signal.reason
+  const error = new Error('The operation was aborted')
+  error.name = 'AbortError'
+  return error
+}
+/** Default backoff wait that stops early when its signal aborts. */
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal))
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>
+    const onAbort = () => { clearTimeout(timer); reject(abortError(signal)) }
+    timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 export interface Tally { skipped: number }
 /** Parses array elements against a schema, skipping invalid items and incrementing `tally.skipped`. */
 export function validItems<T>(item: z.ZodType<T>, list: readonly unknown[], tally?: Tally): T[] {
@@ -71,6 +147,33 @@ export class Commands {
         env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       return stdout
     } catch (error) { throw commandError(error, program) }
+  }
+  /**
+   * Runs a command with bounded retries and exponential backoff for transient failures.
+   * Respects `options.signal` before each attempt and during the backoff wait; aborted work is never retried.
+   */
+  async runWithRetry(program: string, args: string[], options: RetryOptions & { cwd?: string } = {}): Promise<string> {
+    const requested = options.attempts ?? 3
+    const attempts = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : 3
+    const retryable = options.isRetryable ?? isTransientCliError
+    const sleep = options.sleep ?? defaultSleep
+    const { signal, cwd } = options
+    for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted) throw abortError(signal)
+      try {
+        const output = cwd === undefined ? await this.run(program, args) : await this.run(program, args, cwd)
+        if (signal?.aborted) throw abortError(signal)
+        return output
+      } catch (error) {
+        if (signal?.aborted) throw abortError(signal)
+        if (error instanceof Error && error.name === 'AbortError') throw error
+        if (attempt >= attempts || !retryable(error)) throw error
+        const requestedDelay = options.delayMs ? options.delayMs(attempt) : backoffDelay(attempt, options.baseDelayMs, options.maxDelayMs)
+        const delay = Number.isFinite(requestedDelay) ? Math.max(0, requestedDelay) : 0
+        options.onRetry?.(attempt, error)
+        await sleep(delay, signal)
+      }
+    }
   }
   /** Runs the agent's GitHub CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */
   async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.run(this.deployment.github.cli, args)) as T }

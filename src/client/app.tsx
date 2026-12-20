@@ -7,6 +7,7 @@ import { EvalStatus } from './eval.tsx'
 import { ExecutionStatus } from './execution.tsx'
 import { ticketMark } from './marks.ts'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
+import { OperationsModal } from './operations.tsx'
 import { OverviewPage } from './overview.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { HOME, TABS, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
@@ -101,6 +102,7 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
 function Header({ masterId }: { masterId: string | undefined }) {
   const { t, call, openSession, notify } = usePanel()
   const [glossary, setGlossary] = useState(false)
+  const [operations, setOperations] = useState(false)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<{ query: string; value: SearchView }>()
   // Ignore responses from superseded or cleared search requests.
@@ -133,8 +135,11 @@ function Header({ masterId }: { masterId: string | undefined }) {
         onClick={() => setGlossary(true)} />
       <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />} disabled={!masterId}
         onClick={() => { if (masterId) openSession(masterId).catch(failure => notify(errorText(failure))) }}>{t('openMaster')}</Button>
+      <Button variant="ghost" size="sm" icon={<Icon name="settings" size={14} />} aria-haspopup="dialog"
+        onClick={() => setOperations(true)}>{t('operations')}</Button>
     </div>
     <Glossary open={glossary} onClose={() => setGlossary(false)} />
+    <OperationsModal open={operations} onClose={() => setOperations(false)} />
   </header>
 }
 

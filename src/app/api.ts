@@ -8,6 +8,18 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
+import type { WorkspaceExport, WorkspaceRecord } from './workspaces.ts'
+import type { ContextCheckpoint, ContextRollover, ContextSession, ContextSnapshot } from './context-governance.ts'
+import type { IntakeConfirmResult, IntakeProposal, IntakeSession } from './intake.ts'
+import type { GithubDiagnostics } from './github-diagnostics.ts'
+import type { AuditEvent, SecurityConfig } from './security.ts'
+import type { NotificationConfig, NotificationRecord, NotificationSummary } from './notifications.ts'
+import type { MetricsHealth, MetricSnapshotEntry, QuotaConfig, UsageSummary } from './metrics.ts'
+import type { ResolvedWatchdogConfig, WatchdogAction, WatchdogConfig, WatchdogFinding, WatchdogHealth } from './watchdog.ts'
+import type { BackupRecord, DiagnosticCheck, OpsDiagnostics, RestoreResult, UpgradeCheckResult } from './ops.ts'
+import type { CleanupConfig, CleanupPlan, CleanupReport, ResolvedCleanupConfig } from './cleanup.ts'
+import type { OpenSessionResult, SessionSummary, TranscriptView } from './session-view.ts'
+import type { OutboundMessage, ReceiveResult } from '../core/index.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -43,6 +55,52 @@ export interface Api {
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }
+  'GET context': { response: { snapshot: ContextSnapshot; session: ContextSession; checkpoints: ContextCheckpoint[]; pendingCandidates: string[] } }
+  'POST context/checkpoint': { body: { reason?: string }; response: ContextCheckpoint }
+  'POST context/rollover': { body: { nextPhysicalId?: string }; response: ContextRollover & { session: ContextSession } }
+  'GET workspaces': { response: { items: WorkspaceRecord[]; active: WorkspaceRecord } }
+  'POST workspaces': { body: { name: string; id?: string; domain?: string; maxWorkers?: number; metadata?: Record<string, unknown> }; response: WorkspaceRecord }
+  'POST workspaces/:id/switch': { response: { workspace: WorkspaceRecord; restarting: true } }
+  'POST workspaces/:id/action': { body: { action: 'pause' | 'resume' | 'archive' | 'restore' }; response: { workspace: WorkspaceRecord; restarting: boolean } }
+  'POST workspaces/:id/export': { response: WorkspaceExport }
+  'POST workspaces/import': { body: { data: WorkspaceExport; overwrite?: boolean }; response: WorkspaceRecord }
+  'DELETE workspaces/:id': { response: { removed: WorkspaceRecord } }
+  'GET intake': { response: { operatorId: string; registered: boolean; allowed: boolean; sessions: IntakeSession[] } }
+  'PUT intake/config': { body: { operatorId?: string; allowOperator?: boolean }; response: { operatorId: string; allowed: boolean } }
+  'POST intake/sessions': { response: IntakeSession }
+  'GET intake/sessions/:id': { response: IntakeSession }
+  'POST intake/sessions/:id/message': { body: { text: string }; response: IntakeSession }
+  'POST intake/sessions/:id/propose': { body: { title: string; summary: string; scope?: string }; response: IntakeProposal }
+  'POST intake/sessions/:id/confirm': { body: { token: string }; response: IntakeConfirmResult }
+  'POST intake/sessions/:id/reject': { body: { reason: string }; response: IntakeSession }
+  'GET github/diagnostics': { response: GithubDiagnostics }
+  'GET security': { response: { config: SecurityConfig; events: AuditEvent[] } }
+  'PUT security/config': { body: Partial<SecurityConfig>; response: SecurityConfig }
+  'GET notifications': { query?: { limit?: number }; response: { config: NotificationConfig; summary: NotificationSummary; history: NotificationRecord[]; pendingDigest: { id: string; at: string; category: string; level: string; ticketId?: string; summary?: string }[] } }
+  'PUT notifications/config': { body: Partial<NotificationConfig>; response: NotificationConfig }
+  'GET metrics': { response: { snapshot: Record<string, MetricSnapshotEntry>; usage: UsageSummary; quota: QuotaConfig; health: MetricsHealth } }
+  'PUT metrics/quota': { body: QuotaConfig; response: QuotaConfig }
+  'GET watchdog': { response: { config: ResolvedWatchdogConfig; findings: WatchdogFinding[]; health: WatchdogHealth } }
+  'POST watchdog/scan': { response: { findings: WatchdogFinding[] } }
+  'PUT watchdog/config': { body: WatchdogConfig; response: ResolvedWatchdogConfig }
+  'POST watchdog/act': { body: { findingId: string; action?: 'ask_status' | 'pause' | 'stop' | 'notify_person' | 'none' }; response: WatchdogAction }
+  'POST watchdog/acknowledge': { body: { findingId: string }; response: { acknowledged: boolean } }
+  'GET cleanup': { response: { config: ResolvedCleanupConfig; plan: CleanupPlan } }
+  'POST cleanup/plan': { body: { ticketIds?: string[]; includeOrphans?: boolean }; response: CleanupPlan }
+  'POST cleanup/run': { body: { dryRun?: boolean; ticketIds?: string[] }; response: CleanupReport }
+  'PUT cleanup/config': { body: CleanupConfig; response: ResolvedCleanupConfig }
+  'POST cleanup/workspaces': { body: { dryRun?: boolean }; response: { ids: string[] } }
+  'GET ops': { response: OpsDiagnostics }
+  'POST ops/backup': { body: { label?: string }; response: BackupRecord }
+  'POST ops/backups/:id/verify': { response: { ok: boolean; checks: DiagnosticCheck[] } }
+  'POST ops/backups/:id/restore': { body: { dryRun?: boolean; restoreDir?: string }; response: RestoreResult }
+  'GET ops/upgrade-check': { response: UpgradeCheckResult }
+  'GET sessions': { response: SessionSummary[] }
+  'GET sessions/:id/transcript': { query?: { limit?: number }; response: TranscriptView }
+  'GET sessions/:id/open': { response: OpenSessionResult }
+  'POST manual/triggers': { body: { text: string; actorId: string; thread?: string; workspace?: string; url?: string; allowActor?: boolean }; response: { triggerId: string; result: ReceiveResult } }
+  'PUT manual/config': { body: { actorId: string; allowActor?: boolean }; response: { actorId: string; allowed: boolean } }
+  'GET manual/messages': { response: OutboundMessage[] }
 }
 type Path<K> = K extends `${string} ${infer P}` ? P : never
 type Params<P> = P extends `${string}:${infer Name}/${infer Rest}` ? Record<Name, string> & Params<Rest>

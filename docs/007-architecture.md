@@ -395,7 +395,22 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/text.ts` | Copy by key and the wording of domain values, reasons, senders and times |
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
+| `src/client/operations.tsx` | Operations & governance modal and read-only Session transcript fallback |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
+| `src/app/context-governance.ts` | Context budget snapshots, checkpoints, logical/physical Session epochs, and candidate-card backpressure |
+| `src/app/workspaces.ts` | Superagent Workspace registry, lifecycle, isolated state directories, and export/import |
+| `src/app/intake.ts` | Operator-only Chat Intake sessions, proposals, deterministic confirmation, and idempotent Trigger submission |
+| `src/app/security.ts` | Secret redaction, untrusted-content markers, sanitized errors, and bounded audit log |
+| `src/app/github-diagnostics.ts` | GitHub token scopes, push/notifications mode, rate limits, and network error diagnostics |
+| `src/app/notifications.ts` | Notification levels, deduplication, quiet hours, digests, and proxy metrics |
+| `src/app/metrics.ts` | Counters/gauges/timings, model usage/cost accounting, and quota checks |
+| `src/app/watchdog.ts` | Ticket progress anomaly detection, deduplicated findings, and safe actions |
+| `src/app/ops.ts` | Deployment diagnostics, consistent SQLite backups, verification, isolated restore, and upgrade checks |
+| `src/app/cleanup.ts` | Worker directory/worktree/branch cleanup, disk health, DSH workspace cleanup and bootstrap guard |
+| `src/app/session-view.ts` | Main/worker Session metadata projection, bounded transcripts, and safe open/transcript fallback |
+| `src/app/presets.ts` | Filters internal agent presets from user-facing preset listings |
+| `src/sources/chat-intake.ts` | Chat Intake SourceKind, policy part, local outbox channel, and deterministic Trigger builder |
+| `src/sources/manual.ts` | Generic manual/non-code domain SourceKind, trigger builder, outbox storage, and template |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
 
@@ -442,6 +457,16 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
+| `tests/context-governance.spec.ts` | Context snapshots/truncation, checkpoints, Session epoch rollover, and candidate admission |
+| `tests/workspaces.spec.ts` | Workspace registry persistence, isolated directories, lifecycle, export/import, and idempotence |
+| `tests/intake.spec.ts` | Chat Intake clarification/proposal/confirmation, idempotency, rejection, receipts and source kind |
+| `tests/github-diagnostics.spec.ts`, `tests/commands-retry.spec.ts` | GitHub scope/header/error parsing and diagnostics; bounded CLI retry/backoff |
+| `tests/security.spec.ts` | Secret redaction, untrusted content marking, error sanitization, audit persistence and configuration |
+| `tests/metrics.spec.ts`, `tests/watchdog.spec.ts`, `tests/ops.spec.ts` | Metrics/quotas/usage, Watchdog detection/actions, and backup/restore/diagnostics/upgrade checks |
+| `tests/notifications.spec.ts`, `tests/session-view.spec.ts`, `tests/manual-source.spec.ts` | Notification policy/dedupe/digest, Session projections/transcripts, and the manual non-code SourceKind |
+| `tests/cleanup.spec.ts`, `tests/worker-visibility.spec.ts` | Worker cleanup safety/dry-run/branch/worktree policy and session-owned directory creation |
+| `tests/presets.spec.ts` | Hiding internal presets from list/remote roster while keeping resolve/mount by id |
+| `tests/operations-api.spec.ts` | Governance and operations HTTP API on a running Runtime: context, workspaces, intake, manual input, metrics, security, notifications, watchdog, cleanup, backup and sessions |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 
@@ -476,6 +501,7 @@ A generated column is computed from its row's JSON and is empty outside its set,
 | Session prompt history | `session-prompts:<session id>` |
 | Source state | Read positions such as `github-cursor:<number>`, PR CI fingerprints and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
 | Display names | `source-labels:<source id>` |
+| Governance | `context:<logical master>:` snapshots, checkpoints, epoch and candidate admission; `security:audit:`/`security:config`; `notifications:` levels/log/digest; `metrics:` series/usage/quota/notifications; `watchdog:` config/findings/actions; `cleanup:config` and Worker metadata; `intake:` sessions/receipts; `ops:config`; `manual:outbound:` |
 
 Dismissal is stored on its Decision. Input text is rendered from the Ticket when read, so neither needs a separate key-value record.
 

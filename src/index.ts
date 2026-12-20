@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
+import { hideInternalPresets, type PresetRegistryLike } from './app/presets.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 
 export const name = 'dsh-superagent'
@@ -11,6 +12,12 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const machine = machineOf(config)
   // The management panel provides its own settings UI, so disable DSH's auto-generated settings page.
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
+  // Hide the two internal presets from user-facing preset lists while keeping programmatic creation and restore working.
+  ctx.inject(['agentPresets'], child => {
+    const childGet = (child as { get?: (name: string) => unknown }).get
+    const registry = typeof childGet === 'function' ? childGet.call(child, 'agentPresets') as PresetRegistryLike | undefined : undefined
+    if (registry && typeof registry.list === 'function') child.effect(() => hideInternalPresets(registry))
+  })
   // Volatile limits update in place without a restart; account changes restart dsh-superagent. DSH's settings service stops
   // serving this entry while dsh-superagent restarts and rereads it only on a configuration write, so trigger `describe()`
   // after restart to keep open configuration forms editable without a page reload.

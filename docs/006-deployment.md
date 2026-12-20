@@ -164,6 +164,8 @@ Send requests to `http://127.0.0.1:<port>/orchestrator/api/` with `x-orchestrato
 
 API saves have the panel's permissions. They can change execution environment and setup account fields, unlike saves made through the main Session's tools.
 
+The header's **Operations** dialog uses additional loopback routes under the same prefix for the governance services: context snapshots/checkpoints and physical Session rollover (`GET context`, `POST context/checkpoint`, `POST context/rollover`), isolated workspaces (`GET/POST workspaces`, `POST workspaces/:id/switch`, `POST workspaces/:id/action`, export/import/delete), Chat Intake (`GET intake`, `PUT intake/config`, `POST intake/sessions…`), the manual non-code Source (`POST manual/triggers`, `PUT manual/config`, `GET manual/messages`), security redaction/audit configuration (`GET security`, `PUT security/config`), notification levels and deduplication (`GET/PUT notifications`), metrics/quotas (`GET metrics`, `PUT metrics/quota`), Watchdog findings and actions (`GET watchdog`, `POST watchdog/scan`, `PUT watchdog/config`, `POST watchdog/act`), Worker cleanup (`GET cleanup`, `POST cleanup/plan`, `POST cleanup/run`, `PUT cleanup/config`, `POST cleanup/workspaces`), backups/diagnostics (`GET ops`, `POST ops/backup`, verify/restore, `GET ops/upgrade-check`), Session lists/transcripts (`GET sessions`, `GET sessions/:id/transcript`, `GET sessions/:id/open`), and GitHub connection diagnostics (`GET github/diagnostics`).
+
 Agents may rely on these routes and fields. The other routes in `src/app/api.ts` serve the panel and change with it.
 
 | Request | Answer |
@@ -244,6 +246,8 @@ A database migrated by a newer version cannot be opened by an older one. Rollbac
 ### Agent presets
 
 The worker and router presets move shell commands to the background after 5 seconds. A Session cannot load without its preset. Keep the `dsh-superagent-worker` and `dsh-superagent-router` rows in `cordis.patch.yml` while their Sessions are in use; otherwise resume fails with `agent-preset/not-found`.
+
+The plugin hides these two internal presets from user-facing preset listings while keeping programmatic creation and restore by id working. Set `DSH_SUPERAGENT_SHOW_INTERNAL_PRESETS=1` for diagnostics when the full list is needed. Existing Sessions using either preset continue to resume.
 
 ## Troubleshooting
 

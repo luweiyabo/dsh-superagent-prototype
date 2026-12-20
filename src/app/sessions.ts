@@ -46,6 +46,24 @@ interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: 
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
+/** Session controller and workspace registry surface needed to create a Session in a directory. */
+export interface SessionCreationContext {
+  readonly sessionController: Pick<Context['sessionController'], 'create'>
+  readonly workspaceRegistry: Pick<Context['workspaceRegistry'], 'create'>
+}
+/**
+ * Creates session `id` in `cwd` as a session-owned directory without registering a DSH Workspace.
+ * Older DSH versions (or fixtures) whose `sessionController.create` rejects `cwd` fall back to registering a Workspace.
+ */
+export async function createSessionInDirectory(ctx: SessionCreationContext, id: SessionId, cwd: string, agentPreset: string): Promise<void> {
+  try {
+    await ctx.sessionController.create({ sessionId: id, cwd, agentPreset })
+  } catch {
+    // Older DSH versions do not support creating a Session directly in a cwd; keep them working with a Workspace.
+    const workspace = await ctx.workspaceRegistry.create(cwd)
+    await ctx.sessionController.create({ sessionId: id, workspaceId: workspace.id, agentPreset })
+  }
+}
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
@@ -139,10 +157,9 @@ export class Sessions {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+      // Prefer a session-owned cwd so ticket directories do not become DSH projects/Workspaces.
+      await createSessionInDirectory(ctx, id as SessionId, cwd, role === 'worker' ? WORKER_PRESET : ROUTER_PRESET)
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error

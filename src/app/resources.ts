@@ -20,6 +20,7 @@ import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
+import type { ContextCheckpoint, ContextSession, ContextSnapshot } from './context-governance.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -28,6 +29,7 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'threads', holds: 'subscribed threads, newest activity first, with their labels, tickets, current assessment and polling errors' },
   { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
   { name: 'decisions', holds: 'decisions, newest first' },
+  { name: 'context', holds: 'the bounded Router context snapshot, logical/physical Session epoch, checkpoints and pending candidate cards' },
   { name: 'decision/<id>', holds: 'one decision with its audit' },
   { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
     + 'report, and its inputs, newest first', executor: true },
@@ -69,6 +71,13 @@ export interface ResourceHost {
   mayRead(sessionId: string, revision: number): boolean
   feishuPageSize(): number
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
+  /** Optional context-governance projection exposed to the main Session via `orchestrator_read context`. */
+  governance?: {
+    snapshot(): ContextSnapshot
+    session(): ContextSession
+    checkpoints(): ContextCheckpoint[]
+    pendingCandidates(): string[]
+  }
 }
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
@@ -158,6 +167,12 @@ const ROUTES: readonly Route[] = [
     return { ...card, tickets, decisions, ...page }
   }],
   ['decisions', read => list(read, (offset, count) => main(read).store.read.recentDecisions(offset, count).map(decisionCard))],
+  ['context', read => {
+    const host = main(read).governance
+    if (!host) throw new Error('Context governance is not available')
+    return { snapshot: host.snapshot(), session: host.session(), pending_candidates: host.pendingCandidates(),
+      checkpoints: host.checkpoints().map(item => ({ id: item.id, at: item.at, reason: item.reason })) }
+  }],
   ['decision/', read => {
     const decision = main(read).store.decisions.get(read.rest)
     if (!decision) throw new Error('Unknown decision')
