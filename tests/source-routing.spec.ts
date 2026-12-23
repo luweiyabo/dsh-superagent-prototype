@@ -393,6 +393,10 @@ exit 0`
     expect(cellA.store.triggers.get(feishuTriggerId('om_unknown'))).toBeUndefined()
     expect(cellB.store.triggers.get(feishuTriggerId('om_unknown'))).toBeUndefined()
     await vi.waitFor(() => expect(cellA.health.feishu).toMatchObject({ state: 'error', detail: expect.stringContaining('oc_unknown') }), { timeout: 6000 })
+    // Dropped events report health but must not terminate/restart the shared Feishu consumer.
+    await new Promise(resolve => setTimeout(resolve, 1200))
+    expect(larkRuns()).toBe(1)
+    expect(larkPids()).toHaveLength(1)
 
     // Paused projects retain their binding and record events without evaluating them.
     await host.host.projectAction(a.id, 'pause')

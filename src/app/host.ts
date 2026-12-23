@@ -685,10 +685,24 @@ export class HostRuntime extends Service implements SourceHost {
     } else {
       await this.forceUnloadCell(projectId)
     }
-    if (this.closing) return undefined
+    if (this.closing) {
+      if (existing && this.cells.get(projectId) === existing) {
+        this.cells.delete(projectId)
+        this.cellContexts.delete(projectId)
+        this.scheduler.refresh()
+      }
+      return undefined
+    }
     const current = this.registryStore?.get(projectId)
     if (!current || current.status === 'archived') {
-      await this.forceUnloadCell(projectId)
+      if (existing && this.cells.get(projectId) === existing) {
+        this.cells.delete(projectId)
+        this.cellContexts.delete(projectId)
+        this.disposeCellKinds(projectId)
+        this.scheduler.refresh()
+      } else {
+        await this.forceUnloadCell(projectId)
+      }
       return undefined
     }
     return this.loadCell(current, existing)
@@ -895,7 +909,7 @@ export class HostRuntime extends Service implements SourceHost {
     return this.bindingsStore?.feishuDefault(botKey)
   }
 
-  /** Host-level and per-project diagnostics with isolated project checks and redacted paths/details. */
+  /** Host-level and per-project diagnostics with isolated host-file and per-project checks and redacted paths/details. */
   async diagnostics(): Promise<{ checks: DiagnosticCheck[]; projects: Record<string, unknown> }> {
     if (!this.initialized) await this.ready.catch(() => undefined)
     const registry = this.registryStore
@@ -917,9 +931,14 @@ export class HostRuntime extends Service implements SourceHost {
       checks.push({ id: 'projects', state: 'error', detail: 'Project diagnostics are unavailable' })
       return redactValue({ checks, projects })
     }
-    const records = registry.list()
+    let records: ProjectRecord[] | undefined
     try {
+      records = registry.list()
       checks.push({ id: 'registry', state: 'ok', detail: `Project registry readable (${records.length} projects)` })
+    } catch (error) {
+      checks.push({ id: 'registry', state: 'error', detail: error instanceof Error ? error.message : String(error) })
+    }
+    try {
       const hostConfigFile = join(stateDir, 'host-config.json')
       if (existsSync(hostConfigFile)) {
         const stats = lstatSync(hostConfigFile)
@@ -929,6 +948,10 @@ export class HostRuntime extends Service implements SourceHost {
           checks.push({ id: 'hostConfig', state: 'ok', detail: 'Host configuration readable' })
         }
       } else checks.push({ id: 'hostConfig', state: 'ok', detail: 'Host configuration uses defaults' })
+    } catch (error) {
+      checks.push({ id: 'hostConfig', state: 'error', detail: `Host configuration is unreadable: ${error instanceof Error ? error.message : String(error)}` })
+    }
+    try {
       const bindingsFile = join(stateDir, 'entry-bindings.json')
       if (existsSync(bindingsFile)) {
         const stats = lstatSync(bindingsFile)
@@ -938,36 +961,39 @@ export class HostRuntime extends Service implements SourceHost {
           checks.push({ id: 'entryBindings', state: 'ok', detail: 'Host entry bindings readable' })
         }
       } else checks.push({ id: 'entryBindings', state: 'ok', detail: 'No host entry bindings stored yet' })
-      let errors = 0
-      for (const project of records) {
-        try {
-          const cell = this.cells.get(project.id)
-          const projectStateDir = registry.stateDirOf(project.id)
-          const projectChecks = cell
-            ? cell.ops.diagnostics().checks
-            : new OpsService({ stateDir: projectStateDir, databasePath: join(projectStateDir, 'orchestrator.sqlite') }).diagnostics().checks
-          if (projectChecks.some(check => check.state === 'error')) errors++
-          projects[project.id] = {
-            id: project.id, status: project.status, loaded: cell !== undefined, stateDir: projectStateDir,
-            ...(project.rootPath !== undefined ? { rootPath: project.rootPath } : {}), checks: projectChecks,
-          }
-        } catch (error) {
-          errors++
-          projects[project.id] = {
-            id: project.id, status: project.status, loaded: this.cells.has(project.id),
-            checks: [{ id: 'project', state: 'error', detail: error instanceof Error ? error.message : String(error) }],
-          }
+    } catch (error) {
+      checks.push({ id: 'entryBindings', state: 'error', detail: `Host entry bindings are unreadable: ${error instanceof Error ? error.message : String(error)}` })
+    }
+    if (!records) {
+      checks.push({ id: 'projects', state: 'error', detail: 'Project diagnostics are unavailable' })
+      return redactValue({ checks, projects })
+    }
+    let errors = 0
+    for (const project of records) {
+      try {
+        const cell = this.cells.get(project.id)
+        const projectStateDir = registry.stateDirOf(project.id)
+        const projectChecks = cell
+          ? cell.ops.diagnostics().checks
+          : new OpsService({ stateDir: projectStateDir, databasePath: join(projectStateDir, 'orchestrator.sqlite') }).diagnostics().checks
+        if (projectChecks.some(check => check.state === 'error')) errors++
+        projects[project.id] = {
+          id: project.id, status: project.status, loaded: cell !== undefined, stateDir: projectStateDir,
+          ...(project.rootPath !== undefined ? { rootPath: project.rootPath } : {}), checks: projectChecks,
+        }
+      } catch (error) {
+        errors++
+        projects[project.id] = {
+          id: project.id, status: project.status, loaded: this.cells.has(project.id),
+          checks: [{ id: 'project', state: 'error', detail: error instanceof Error ? error.message : String(error) }],
         }
       }
-      checks.push({
-        id: 'projects',
-        state: errors > 0 ? 'error' : 'ok',
-        detail: errors > 0 ? `${errors} of ${records.length} projects report errors` : `${records.length} projects checked`,
-      })
-    } catch (error) {
-      checks.push({ id: 'registry', state: 'error', detail: error instanceof Error ? error.message : String(error) })
-      checks.push({ id: 'projects', state: 'error', detail: 'Project diagnostics failed' })
     }
+    checks.push({
+      id: 'projects',
+      state: errors > 0 ? 'error' : 'ok',
+      detail: errors > 0 ? `${errors} of ${records.length} projects report errors` : `${records.length} projects checked`,
+    })
     return redactValue({ checks, projects })
   }
 

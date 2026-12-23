@@ -147,17 +147,22 @@ describe('host operations', () => {
       ['traversal-state', { version: 2, createdAt: NOW, stateFiles: ['../projects.json'] }],
       ['traversal-project-file', { version: 2, createdAt: NOW, projects: [{ id: a.id, database: 'orchestrator.sqlite', files: ['../env.json'] }] }],
       ['traversal-checksum', { version: 2, createdAt: NOW, checksums: { '../outside': '0'.repeat(64) } }],
+      ['missing-checksums', { version: 2, createdAt: NOW, projects: [] }],
+      ['missing-projects', { version: 2, createdAt: NOW, checksums: {} }],
+      ['v2-empty', { version: 2, createdAt: NOW }],
     ] as const) {
       writeBackupDir(host.directory, id, manifest)
       const checked = await host.host.verifyBackup(id)
       expect(checked.ok, id).toBe(false)
       expect(checked.checks.some(check => check.id === 'manifest' && check.state === 'error'), id).toBe(true)
     }
+    expect((await host.host.restoreBackup('missing-checksums')).restored).toBe(false)
 
     writeBackupDir(host.directory, 'malformed', '{not json')
     expect((await host.host.verifyBackup('malformed')).ok).toBe(false)
     expect(host.host.backups().map(record => record.id)).not.toContain('malformed')
     expect(host.host.backups().map(record => record.id)).not.toContain('traversal-id')
+    expect(host.host.backups().map(record => record.id)).not.toContain('missing-checksums')
 
     const tampered = await host.host.backup('tampered')
     const manifestPath = join(tampered.path, 'manifest.json')
@@ -249,14 +254,21 @@ describe('host operations', () => {
     const b = host.registry.create({ name: 'Beta', rootPath: host.dir('beta') })
     const ca = await host.host.ensureCell(a.id)
     const cb = await host.host.ensureCell(b.id)
+    const envMarker = 'env-only-marker-xyz'
+    const executorBlock = ca.settings.block('executor')
+    await ca.settings.save('executor', { ...executorBlock.value as Record<string, unknown>, blockedCommands: [envMarker] },
+      executorBlock.revision, 'panel')
+    expect(readFileSync(join(host.registry.stateDirOf(a.id), 'env.json'), 'utf8')).toContain(envMarker)
     ;(ca.health as Record<string, Health>).worker = { state: 'error', detail: `failed with ${SECRET}`, at: NOW }
     ca.metrics.counter('tokens', { token: SECRET })
 
     const health = host.host.health()
     expect(health[`projects.${a.id}.worker`]).toMatchObject({ state: 'error' })
     expect(health[`projects.${a.id}.worker`]?.detail).toContain('[REDACTED]')
-    expect(JSON.stringify(health)).not.toContain(SECRET)
-    expect(JSON.stringify(health)).not.toContain('env.json')
+    const healthSerialized = JSON.stringify(health)
+    expect(healthSerialized).not.toContain(SECRET)
+    expect(healthSerialized).not.toContain('env.json')
+    expect(healthSerialized).not.toContain(envMarker)
     expect(health[`projects.${b.id}.runtime`]).toMatchObject({ state: 'ready' })
     expect(cb.health.runtime?.state).toBe('ready')
     expect(health.runtime).toMatchObject({ state: 'ready' })
@@ -266,6 +278,7 @@ describe('host operations', () => {
     expect(metrics.projects[b.id]).toBeTruthy()
     const serialized = JSON.stringify(metrics)
     expect(serialized).not.toContain(SECRET)
+    expect(serialized).not.toContain(envMarker)
     expect(serialized).toContain('[REDACTED]')
     expect(serialized).toContain(`"projectId":"${a.id}"`)
 
@@ -284,6 +297,25 @@ describe('host operations', () => {
     expect(bEntry.checks.some(check => check.id === 'database' && check.state === 'ok')).toBe(true)
     expect(corruptEntry.checks.some(check => check.state === 'error')).toBe(true)
     expect(JSON.stringify(diag)).not.toContain(SECRET)
+    expect(JSON.stringify(diag)).not.toContain(envMarker)
+  })
+
+  it('isolates malformed host config and bindings files from per-project diagnostics', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const a = host.registry.create({ name: 'Alpha', rootPath: host.dir('alpha') })
+    await host.host.ensureCell(a.id)
+    writeFileSync(join(host.directory, 'host-config.json'), '{not json')
+    writeFileSync(join(host.directory, 'entry-bindings.json'), '{not json')
+    const diag = await host.host.diagnostics()
+    expect(diag.checks.filter(check => check.id === 'registry')).toHaveLength(1)
+    expect(diag.checks.find(check => check.id === 'registry')?.state).toBe('ok')
+    expect(diag.checks.find(check => check.id === 'hostConfig')?.state).toBe('error')
+    expect(diag.checks.find(check => check.id === 'entryBindings')?.state).toBe('error')
+    expect(diag.checks.filter(check => check.id === 'projects')).toHaveLength(1)
+    expect(diag.projects[a.id]).toBeTruthy()
+    const entry = diag.projects[a.id] as { checks: DiagnosticCheck[] }
+    expect(entry.checks.some(check => check.id === 'database' && check.state === 'ok')).toBe(true)
   })
 
   it('bootstraps operator identity, environment, bindings, host dispatcher, and refreshes them idempotently', async () => {

@@ -119,9 +119,14 @@ export interface ProjectQuotaRequest {
   softLimit?: boolean
 }
 export type ProjectQuotaView = QuotaConfig & { maxWorkers?: number; weight?: number }
-/** Host diagnostics extend the operations diagnostics shape with per-project isolated results. */
+/**
+ * Host diagnostics extend the operations diagnostics shape with per-project isolated results and explicit host state file fields.
+ * For compatibility with `OpsDiagnostics` consumers, `databasePath`/`databaseBytes` alias the host registry file
+ * (`projects.json`) and `walBytes` is always 0.
+ */
 export interface HostOpsDiagnostics extends OpsDiagnostics {
   projects: Record<string, unknown>
+  host: { registryPath: string; registryBytes: number; hostConfigPath: string; bindingsPath: string }
 }
 /** Aggregated host metrics with per-project snapshots and a global summary. */
 export interface HostMetrics {

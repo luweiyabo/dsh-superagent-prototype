@@ -536,11 +536,20 @@ export class OpsService {
   private readBackup(id: string): BackupRecord | undefined {
     const path = join(this.current.backupDir, id)
     try {
-      if (!safeName(id) || lstatSync(path).isSymbolicLink()) return undefined
-      const raw: unknown = JSON.parse(readFileSync(join(path, 'manifest.json'), 'utf8'))
+      if (!safeName(id)) return undefined
+      const directoryStats = lstatSync(path)
+      if (directoryStats.isSymbolicLink() || !directoryStats.isDirectory()) return undefined
+      const manifestPath = join(path, 'manifest.json')
+      const manifestStats = lstatSync(manifestPath)
+      if (manifestStats.isSymbolicLink() || !manifestStats.isFile()) return undefined
+      const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
       if (!isObject(raw)) return undefined
       if (raw.version !== 1 && raw.version !== 2) return undefined
       if (typeof raw.createdAt !== 'string' || raw.createdAt.length === 0) return undefined
+      if (raw.version === 2) {
+        if (!Array.isArray(raw.projects)) return undefined
+        if (raw.checksums === undefined || !isObject(raw.checksums)) return undefined
+      }
       const manifest: BackupManifest = { version: raw.version, createdAt: raw.createdAt }
       if (raw.database !== undefined) {
         if (!safeName(raw.database)) return undefined
@@ -677,10 +686,13 @@ export class OpsService {
       try {
         liveExec(vacuumSql)
         if (succeeded()) return { ok: true }
-      } catch { /* Fall through to checkpoint/copy. */ }
+      } catch { /* Fall through to a fresh connection and checkpoint/copy. */ }
     }
     if (!existsSync(databasePath)) return { ok: false }
-    if (!liveExec) {
+    try {
+      if (existsSync(target)) rmSync(target, { force: true })
+    } catch { /* Best effort cleanup before retrying. */ }
+    {
       let db: DatabaseSync | undefined
       try {
         db = new DatabaseSync(databasePath)
@@ -799,11 +811,8 @@ export class OpsService {
     const checksums: Record<string, string> = {}
     let bytes = 0
     const recordChecksum = (relativePath: string, absolutePath: string): void => {
-      try {
-        const hash = hashFile(absolutePath)
-        checksums[relativePath] = hash
-        bytes += fileSize(absolutePath)
-      } catch { /* Optional files are not checksummed. */ }
+      checksums[relativePath] = hashFile(absolutePath)
+      bytes += fileSize(absolutePath)
     }
     try {
       const copiedState: string[] = []
@@ -952,6 +961,10 @@ export class OpsService {
 
   private verifyHostBackup(record: BackupRecord, checks: DiagnosticCheck[]): void {
     const manifest = record.manifest
+    if (!Array.isArray(manifest.projects) || manifest.checksums === undefined) {
+      checks.push({ id: 'manifest', state: 'error', detail: 'Version 2 backup manifest requires projects and checksums' })
+      return
+    }
     const symlink = findSymlink(record.path)
     if (symlink) checks.push({ id: 'symlinks', state: 'error', detail: `Refusing symbolic link at ${symlink}` })
     if (manifest.database) {

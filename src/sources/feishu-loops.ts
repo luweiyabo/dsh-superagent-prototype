@@ -69,7 +69,7 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
 export const consumerRetry = (previous: number | undefined, ranMs: number): number =>
   previous === undefined || ranMs >= 60_000 ? 1000 : Math.min(previous * 2, 60_000)
 async function consumeEvents(options: { cli: string; signal: AbortSignal; report: (value: Health) => void;
-  onEvent: (input: unknown) => Promise<void> | void }): Promise<void> {
+  onEvent: (input: unknown) => Promise<void | boolean> | void | boolean }): Promise<void> {
   const child = spawn(options.cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
     { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
       LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
@@ -89,7 +89,8 @@ async function consumeEvents(options: { cli: string; signal: AbortSignal; report
   stdout.on('line', (line: string) => {
     chain = chain.then(async () => {
       if (line.length > 1_048_576) throw new Error('Feishu event exceeds 1 MiB')
-      await options.onEvent(JSON.parse(line))
+      const handled = await options.onEvent(JSON.parse(line))
+      if (handled === false) failed = true
     }).catch(error => { failed = true; options.report({ state: 'error', detail: String(error) }) })
   })
   try {
@@ -138,14 +139,14 @@ async function projectStatusLoop(ctx: SourceContext, signal: AbortSignal): Promi
 }
 
 async function runSharedConsumer(options: { cli: string; bot: FeishuBot; signal: AbortSignal;
-  dispatch: (input: unknown) => Promise<void>; report: (value: Health) => void }): Promise<void> {
+  dispatch: (input: unknown) => Promise<boolean>; report: (value: Health) => void }): Promise<void> {
   let retry: number | undefined
   while (!options.signal.aborted) {
     const began = Date.now()
     try {
       await consumeEvents({ cli: options.cli, signal: options.signal, report: options.report, onEvent: async input => {
-        if (options.signal.aborted) return
-        await options.dispatch(input)
+        if (options.signal.aborted) return true
+        return await options.dispatch(input)
       } })
     } catch (error) {
       if (!options.signal.aborted) options.report({ state: 'error', detail: String(error) })
@@ -327,44 +328,42 @@ export class FeishuIngress {
     }
   }
 
-  /** A dropped event is an error on the bot's projects and marks the shared consumer as failed so a late ready cannot clear it. */
-  private drop(botKey: string, chatId: string, direct: boolean, reason = 'unbound, conflicting or archived'): never {
-    throw new Error(`Dropped Feishu event for ${reason} chat ${botKey}:${chatId}${direct ? ' (direct)' : ''}`)
+  /** Reports a dropped event on the bot's projects without terminating the shared consumer; false suppresses a late ready overwrite. */
+  private drop(botKey: string, chatId: string, direct: boolean, reason = 'unbound, conflicting or archived'): boolean {
+    this.reportBot(botKey, { state: 'error', detail: `Dropped Feishu event for ${reason} chat ${botKey}:${chatId}${direct ? ' (direct)' : ''}` })
+    return false
   }
 
-  private async dispatch(botKey: string, bot: FeishuBot, input: unknown): Promise<void> {
+  private async dispatch(botKey: string, bot: FeishuBot, input: unknown): Promise<boolean> {
     const trigger = feishuTrigger(input, bot.botId, bot.appId)
-    if (!trigger) return
+    if (!trigger) return true
     const chatId = String(trigger.meta.chatId ?? '')
     const direct = trigger.meta.direct === true
     const statuses = new Map((this.host.projects?.() ?? []).map(project => [project.id, project.status]))
     const target = this.router.route(botKey, chatId, direct)
     if (!target || (statuses.get(target) !== 'active' && statuses.get(target) !== 'paused')) {
-      this.drop(botKey, chatId, direct)
-      return
+      return this.drop(botKey, chatId, direct)
     }
     let ctx: SourceContext
     try { ctx = await this.host.contextFor!(target, FEISHU_KIND) } catch {
-      this.drop(botKey, chatId, direct, 'unavailable project')
-      return
+      return this.drop(botKey, chatId, direct, 'unavailable project')
     }
     const config = enabled(ctx)
-    if (!config) return
+    if (!config) return true
     let currentBot: FeishuBot | undefined
     try { if (ctx.configured()) currentBot = ctx.deployment.feishu } catch { currentBot = undefined }
     if (!currentBot || feishuBotKey(currentBot) !== botKey) {
-      this.drop(botKey, chatId, direct)
-      return
+      return this.drop(botKey, chatId, direct)
     }
     const listed = config.chats.some(chat => chat.chatId === chatId)
     if (direct ? !config.directMessages : (!listed && config.otherChats !== 'mentions')) {
-      this.drop(botKey, chatId, direct)
-      return
+      return this.drop(botKey, chatId, direct)
     }
     const chats = ctx.state.get(KV.feishu.chats) ?? {}
     chats[chatId] = direct
     ctx.state.set(KV.feishu.chats, chats)
     await receive(ctx, trigger)
+    return true
   }
 }
 

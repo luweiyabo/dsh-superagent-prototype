@@ -162,9 +162,20 @@ function hostRoutes(host: HostRuntime): HostRouteTable {
     'GET projects': () => redactValue({ items: host.registry.list() }),
     'POST projects': async ({ body }) => {
       const input = ProjectCreateBodySchema.parse(await body())
-      const created = registry(() => host.registry.create(input))
-      await registryAsync(() => host.bootstrapProject(created.id))
-      return redactValue(created)
+      let created: ProjectRecord | undefined
+      try {
+        created = registry(() => host.registry.create(input))
+        await registryAsync(() => host.bootstrapProject(created!.id))
+        return redactValue(created!)
+      } catch (error) {
+        if (created) {
+          try {
+            await host.projectAction(created.id, 'archive')
+            host.registry.remove(created.id)
+          } catch { /* Preserve the original bootstrap failure. */ }
+        }
+        throw error
+      }
     },
     'GET projects/:id': ({ params }) => redactValue(requireProject(host, params.id)),
     'PATCH projects/:id': async ({ params, body }) => {
@@ -234,6 +245,10 @@ function hostRoutes(host: HostRuntime): HostRouteTable {
       try { databaseBytes = statSync(registryFile).size } catch { /* Registry may not exist yet. */ }
       const view: HostOpsDiagnostics = {
         at: new Date().toISOString(), stateDir, databasePath: registryFile, databaseBytes, walBytes: 0,
+        host: {
+          registryPath: registryFile, registryBytes: databaseBytes,
+          hostConfigPath: join(stateDir, 'host-config.json'), bindingsPath: join(stateDir, 'entry-bindings.json'),
+        },
         disk: host.diskStatus(), checks: diag.checks, backups: host.backups(), projects: diag.projects,
       }
       return redactValue(view)

@@ -106,6 +106,7 @@ export const DECISION_KINDS: Readonly<Record<DecisionFilter, string>> = { work: 
 const HOST_ROUTE_KEYS = new Set<string>([
   'GET state', 'GET health', 'GET projects', 'POST projects', 'GET projects/:id', 'PATCH projects/:id', 'DELETE projects/:id',
   'POST projects/:id/action', 'GET metrics/quota', 'PUT metrics/quota', 'GET metrics/aggregate', 'GET ops', 'GET ops/diagnostics',
+  'POST ops/backup', 'POST ops/backups/:id/verify', 'POST ops/backups/:id/restore',
   'GET projects/:id/state', 'PUT projects/:id/metrics/quota',
 ])
 export type Call = {
