@@ -313,6 +313,8 @@ export async function startHostRuntime(options: {
   seed?: (directory: string) => void
   /** Answers a project setup probe argv, as the host's worker subprocess would. */
   probe?: (argv: readonly string[]) => string | Promise<string>
+  /** Simulates DSH returning a different actual Session ID for a requested create. */
+  actualSessionId?: (requested: string) => string
 } = {}) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'orchestrator-host-runtime-')))
   options.seed?.(directory)
@@ -333,6 +335,8 @@ export async function startHostRuntime(options: {
     insertSessionBefore(sessionId: string, beforeSessionId?: string): Promise<void>
   }>()
   const archivedSessions = new Set<string>()
+  const turnCounters = new Map<string, number>()
+  const agentPresets = { select: vi.fn(async (_agent: unknown, preset: string) => preset) }
   const canonical = (path: string): string => {
     try { return realpathSync(path) } catch { return resolve(path) }
   }
@@ -373,7 +377,10 @@ export async function startHostRuntime(options: {
       }
       archivedSessions.add(sessionId)
     }),
-    unarchiveSession: vi.fn(async (sessionId: string) => { archivedSessions.delete(sessionId) }),
+    unarchiveSession: vi.fn(async (sessionId: string) => {
+      archivedSessions.delete(sessionId)
+      ctx.emit('workspace/session-unarchiving', { sessionId } as never)
+    }),
     get archivedSessionIds() { return [...archivedSessions] },
   }
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
@@ -381,18 +388,20 @@ export async function startHostRuntime(options: {
   const modelController = { catalog: vi.fn(async (): Promise<ModelCatalog> => catalog) }
   const controller = {
     create: vi.fn(async (request: { sessionId: string; cwd?: string; agentPreset?: string; workspaceId?: string }) => {
-      const { sessionId } = request
+      const requestedId = request.sessionId
+      const sessionId = options.actualSessionId ? options.actualSessionId(requestedId) : requestedId
+      const workspace = request.workspaceId ? workspaces.get(request.workspaceId) : undefined
+      const effectiveCwd = request.cwd ?? workspace?.path
       sessionHeaders.set(sessionId, {
-        ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
+        ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
         ...(request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {}),
         ...(request.workspaceId !== undefined ? { workspaceId: request.workspaceId } : {}),
       })
-      if (request.workspaceId && workspaces.has(request.workspaceId)) {
-        const workspace = workspaces.get(request.workspaceId)!
+      if (workspace) {
         if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds.unshift(sessionId)
       } else if (request.cwd) {
-        const workspace = workspaces.get(canonical(request.cwd))
-        if (workspace && !workspace.sessionIds.includes(sessionId)) workspace.sessionIds.unshift(sessionId)
+        const own = workspaces.get(canonical(request.cwd))
+        if (own && !own.sessionIds.includes(sessionId)) own.sessionIds.unshift(sessionId)
       }
       if (agents.has(sessionId)) return { sessionId, agentPreset: request.agentPreset }
       const agentCtx = new Context()
@@ -423,7 +432,7 @@ export async function startHostRuntime(options: {
       const session = {
         id: sessionId,
         header: {
-          ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
+          ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
           ...(request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {}),
           ...(request.workspaceId !== undefined ? { workspaceId: request.workspaceId } : {}),
         },
@@ -496,6 +505,7 @@ export async function startHostRuntime(options: {
     agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
     modelController, sessionPersistence: persistence, workspaceRegistry, permissionPresets: { set: vi.fn() }, subprocess, webServer,
     jobs: jobs.service, subagents: subagents.service, tools: minimalTools, systemPrompt: { section: () => () => {} }, skills: { register: () => () => {} },
+    agentPresets,
   }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
@@ -525,6 +535,35 @@ export async function startHostRuntime(options: {
   const archiveSession = async (sessionId: string, options: { stopActivity?: boolean } = { stopActivity: true }) => {
     await workspaceRegistry.archiveSession(sessionId, options)
   }
+  const unarchiveSession = (sessionId: string) => workspaceRegistry.unarchiveSession(sessionId)
+  /** Records a DSH user message as a new turn's claimed message and emits its session events. */
+  const userMessage = (sessionId: string, messageId: string, text: string, seq?: number): void => {
+    const agent = agents.get(sessionId)
+    if (!agent) throw new Error(`Unknown agent: ${sessionId}`)
+    const turn = (turnCounters.get(sessionId) ?? 0) + 1
+    turnCounters.set(sessionId, turn)
+    const message = { id: messageId, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } } as unknown as UserMessage
+    const session = (agent as unknown as { session: unknown }).session
+    ctx.emit('session/event', session as never, { type: 'turn/start', data: { turn }, ...(seq !== undefined ? { seq } : {}) } as never)
+    ctx.emit('agent/inbox/claimed', { agent, message, turn } as never)
+    ctx.emit('session/event', session as never, { type: 'user/message', data: message, ...(seq !== undefined ? { seq } : {}) } as never)
+  }
+  /** Records a steered DSH message claimed by the current turn without starting a new turn. */
+  const steerMessage = (sessionId: string, messageId: string, text: string, seq?: number): void => {
+    const agent = agents.get(sessionId)
+    if (!agent) throw new Error(`Unknown agent: ${sessionId}`)
+    const turn = turnCounters.get(sessionId) ?? 1
+    const message = { id: messageId, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } } as unknown as UserMessage
+    const session = (agent as unknown as { session: unknown }).session
+    ctx.emit('agent/inbox/claimed', { agent, message, turn } as never)
+    ctx.emit('session/event', session as never, { type: 'user/message', data: message, ...(seq !== undefined ? { seq } : {}) } as never)
+  }
+  /** Delivers a trigger to a loaded project cell synchronously. */
+  const receiveInCell = (projectId: string, trigger: Trigger) => {
+    const cell = host.cell(projectId)
+    if (!cell) throw new Error(`No loaded cell for project: ${projectId}`)
+    return cell.receive(trigger)
+  }
   /** Re-announces an existing DSH agent as DSH does when a Session is reopened, without creating a new agent. */
   const emitAgentCreated = async (sessionId: string): Promise<void> => {
     const agent = agents.get(sessionId)
@@ -546,7 +585,8 @@ export async function startHostRuntime(options: {
   }
   return {
     directory, dir, host, registry, originalPath, api, stop, ctx, agents, tools, deliveries, runTool, controller, modelController,
-    persistence, subprocess, webServer, jobs, subagents, workspaceRegistry, workspaceSessions, sessionHeaders, archiveSession, restarts,
+    persistence, subprocess, webServer, jobs, subagents, workspaceRegistry, workspaceSessions, sessionHeaders, archiveSession,
+    unarchiveSession, userMessage, steerMessage, receiveInCell, agentPresets, restarts,
     shellCalls, emitAgentCreated, emitSessionCreated,
   }
 }

@@ -16,12 +16,14 @@ import { migrateLegacyProjects } from './project-migration.ts'
 import { ProjectEnvironmentStore } from './project-env.ts'
 import { ProjectRegistry, type ProjectRecord } from './projects.ts'
 import { installHostEnvironment } from './project-setup.ts'
+import { ProjectSessionManager } from './dsh-sessions.ts'
 import { Runtime, type ProjectCellOptions } from './runtime.ts'
 import { Store } from './store.ts'
 import { WorkerScheduler } from './worker-scheduler.ts'
 import type { SourceHost, SourceContext } from '../sources/host.ts'
 import type { SourceKind } from '../sources/kind.ts'
 import { SourceRegistry } from '../sources/registry.ts'
+import { createDshKind } from '../sources/dsh.ts'
 import { feishuKind } from '../sources/feishu.ts'
 import { feishuBotKey } from '../sources/feishu-router.ts'
 
@@ -40,6 +42,8 @@ export class HostRuntime extends Service implements SourceHost {
   readonly scheduler: WorkerScheduler
   /** Temporary host-level source registry accepting plugin registrations even before any cell exists. */
   readonly sources: SourceRegistry
+  /** Host-owned DSH project chat Session and fenced brain lease manager. */
+  readonly projectSessions: ProjectSessionManager
   private readonly machine: Machine
   private readonly restart: () => void
   private readonly hostStopped = new AbortController()
@@ -86,6 +90,8 @@ export class HostRuntime extends Service implements SourceHost {
         for (const cell of this.cells.values()) this.detachKind(cell.project.id, kind.kind)
       }
     })
+    this.projectSessions = new ProjectSessionManager({ context: ctx, host: this })
+    this.sources.register(createDshKind({ deliver: (sessionId, message) => this.projectSessions.deliverToSession(sessionId, message) }))
     // Host-level DSH listeners stay active while cells hibernate/unload and lazily load/decorate the owning cell first.
     this.disposeAgentCreated = ctx.on('agent/created', async ({ agent }) => { await this.adoptAgent(agent); return undefined })
     this.disposeSessionCreated = ctx.on('session/created', session => this.loadSessionCell(session))
@@ -235,6 +241,7 @@ export class HostRuntime extends Service implements SourceHost {
     try {
       const cell = await this.ensureCell(project.id)
       if (this.closing) return
+      this.applySessionBinding(cell, agent.id, cwd)
       await cell.sessions.adopt(agent)
     } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not adopt Session %s for project %s: %s', agent.id, project.id, String(error))
@@ -253,11 +260,33 @@ export class HostRuntime extends Service implements SourceHost {
       if (!project || project.status === 'archived') return
       const cell = await this.ensureCell(project.id)
       if (this.closing) return
+      this.applySessionBinding(cell, String(session.id), cwd)
       const agent = this.ctx.agents.get(session.id)
       if (agent) await cell.sessions.adopt(agent)
     } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not load the cell for Session %s: %s', String(session.id), String(error))
     }
+  }
+
+  /** Applies the manager's persisted/resolved Session role to a cell before it decorates the Session. */
+  private applySessionBinding(cell: Runtime, sessionId: string, cwd: string): void {
+    try {
+      const binding = this.projectSessions.bindSession(sessionId, cwd)
+      const role = binding?.role ?? this.projectSessions.sessionRole(sessionId)
+      if (role) cell.sessions.setSessionRole(sessionId, role)
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not bind DSH Session %s: %s', sessionId, String(error))
+    }
+  }
+
+  /** Opens or creates a project's visible primary Session in its root Workspace, leases the brain to it, and replays held replies. */
+  ensurePrimarySession(projectId: string): Promise<{ sessionId: string; created: boolean }> {
+    return this.projectSessions.ensurePrimary(projectId)
+  }
+
+  /** Creates or restores the hidden router-preset fallback brain in the project state directory and leases the brain to it. */
+  ensureFallback(projectId: string): Promise<string> {
+    return this.projectSessions.ensureFallback(projectId)
   }
 
   private async ensureHostEnvironment(): Promise<void> {
@@ -345,6 +374,14 @@ export class HostRuntime extends Service implements SourceHost {
           this.projectSettingsChanged(projectId, block, before, after)
         },
         serializeSettingsSave: work => this.withSettingsSaveLock(work),
+        dshSessions: {
+          claimRequest: sessionId => this.projectSessions.claimRequest(sessionId),
+          checkLease: sessionId => this.projectSessions.checkLease(sessionId),
+          runWithLease: <T>(sessionId: string, work: () => T | Promise<T>) => this.projectSessions.runWithLease(sessionId, work),
+          ensureBrain: projectId => this.projectSessions.ensureBrain(projectId),
+          bindSession: (sessionId, cwd) => this.projectSessions.bindSession(sessionId, cwd),
+          sessionRole: sessionId => this.projectSessions.sessionRole(sessionId),
+        },
       },
     }
     const machine: Machine = { ...this.machine, stateDir: registry.stateDirOf(project.id) }
@@ -712,6 +749,7 @@ export class HostRuntime extends Service implements SourceHost {
     } finally {
       try { this.disposeAgentCreated() } catch { /* Best effort listener removal. */ }
       try { this.disposeSessionCreated() } catch { /* Best effort listener removal. */ }
+      this.projectSessions.dispose()
       const restore = this.restoreEnvironment
       this.restoreEnvironment = undefined
       try { restore?.() } catch (error) { this.ctx.logger.warn('dsh-superagent could not restore the host environment: %s', String(error)) }

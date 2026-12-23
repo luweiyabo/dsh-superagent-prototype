@@ -31,7 +31,7 @@ const ProjectPatchBodySchema = z.object({
   metadata: z.record(z.string(), z.unknown()).nullable().optional(),
 }).strict()
 
-const ProjectActionBodySchema = z.object({ action: z.enum(['pause', 'resume', 'archive', 'restore']) }).strict()
+const ProjectActionBodySchema = z.object({ action: z.enum(['pause', 'resume', 'archive', 'restore', 'open-main-session']) }).strict()
 
 const HostQuotaBodySchema = z.object({
   globalMaxWorkers: z.number().int().min(1).max(64).nullable().optional(),
@@ -69,7 +69,8 @@ function mapProjectError(error: unknown): unknown {
   if (/project is archived|archived project must|only paused or archived|is not archived|cannot restore|conflict|overlaps|already bound|already exists/i.test(message)) {
     return new RouteError(409, message)
   }
-  if (/^(Invalid project id|Invalid project record|Project .* has .*|Project name must not be empty|rootPath (?:is required|does not exist|is not a directory)|(?:maxWorkers|weight) must be a positive integer|repository must be owner\/name|Unknown project action|Invalid entry binding|Invalid binding kind|Invalid .* binding key|bindings must be an array)/i.test(message)) {
+  if (/^(Invalid project id|Invalid project record|Project .* has .*|Project name must not be empty|rootPath (?:is required|does not exist|is not a directory)|(?:maxWorkers|weight) must be a positive integer|repository must be owner\/name|Unknown project action|Invalid entry binding|Invalid binding kind|Invalid .* binding key|bindings must be an array)/i.test(message)
+    || /has no rootPath|bind a project directory/i.test(message)) {
     return new RouteError(400, message)
   }
   return error
@@ -196,8 +197,15 @@ function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
       const id = params.id
       validateProjectId(id)
       const request = ProjectActionBodySchema.parse(await body())
-      if (!host.registry.get(id)) throw new RouteError(404, `Unknown project: ${id}`)
-      const project = await registryAsync(() => host.projectAction(id, request.action))
+      const record = host.registry.get(id)
+      if (!record) throw new RouteError(404, `Unknown project: ${id}`)
+      const action = request.action
+      if (action === 'open-main-session') {
+        if (record.status === 'archived') throw new RouteError(409, `Project is archived: ${id}`)
+        const opened = await registryAsync(() => host.ensurePrimarySession(id))
+        return redactValue({ project: host.registry.get(id) ?? record, sessionId: opened.sessionId, created: opened.created })
+      }
+      const project = await registryAsync(() => host.projectAction(id, action))
       return redactValue({ project })
     },
     'GET metrics/quota': () => host.hostConfig.get(),

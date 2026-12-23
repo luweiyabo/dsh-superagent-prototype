@@ -60,9 +60,10 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
 
 export function OverviewPage() {
   const { t, call, navigate } = usePanel()
-  const { setup } = usePanelData()
+  const { setup, state } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET overview'), [])
   if (!data) return <LoadState error={error} loading />
+  const held = state?.held ?? []
   const stat = (label: string, value: ReactNode, route?: Route) => <span className="dt-stat">
     <span className="dt-stat-label">{label}</span>
     {route ? <button type="button" className="dt-textlink dt-stat-value" onClick={() => navigate(route)}>{value}</button> : <span
@@ -72,6 +73,12 @@ export function OverviewPage() {
     onClick={() => navigate(route)}>{t('details')}</button>
   return <>
     {error && <LoadState error={error} loading={false} />}
+    {held.length > 0 && <Section title={t('heldReplies')} count={held.length}>
+      <ul className="dt-list">{held.map(reply => <li key={reply.id} className="dt-row"><div className="dt-row-main">
+        <div className="dt-row-title">{reply.text}</div>
+        <div className="dt-row-meta">{t('heldReplyTo', { session: reply.sessionId })}</div>
+      </div></li>)}</ul>
+    </Section>}
     <Section title={t('pendingTickets')} count={data.person.length}>
       {data.person.length ? <ul className="dt-list dt-cards">{data.person.map(ticket => <TicketLine key={ticket.id} ticket={ticket} question
         onChanged={reload} />)}</ul>

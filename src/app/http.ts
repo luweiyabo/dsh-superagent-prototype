@@ -84,6 +84,8 @@ export interface HttpHost {
   snapshotContext(): ContextSnapshot
   checkpointContext(reason?: string): ContextCheckpoint
   rolloverMasterSession(nextPhysicalId?: string): Promise<ContextRollover & { session: ContextSession }>
+  /** Pending outbound dsh replies held while their target Session is archived/unavailable. */
+  heldReplies?(): { id: string; sessionId: string; thread: string; text: string; kind: string }[]
   intakeService(): ChatIntake
   intakeOutbox(sessionId?: string): OutboundMessage[]
   configureIntake(input: { operatorId?: string; allowOperator?: boolean }): Promise<{ operatorId: string; allowed: boolean }>
@@ -112,7 +114,8 @@ export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
   return redactValue({ setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health })
+    masterId: runtime.masterId, paused: settings.paused, health: runtime.health,
+    ...(runtime.heldReplies ? { held: runtime.heldReplies() } : {}) })
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links(),
   projectId: runtime.projectId ?? 'default' })

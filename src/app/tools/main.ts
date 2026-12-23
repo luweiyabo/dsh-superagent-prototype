@@ -10,8 +10,10 @@ import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import type { Sessions } from '../sessions.ts'
+import type { SessionRole } from '../session-ids.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
+import { orchestratorRequestTool, type ProjectRequestHost } from './project.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -31,6 +33,46 @@ export interface MainToolsHost {
   sendReplies(): Promise<void>
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
+  /** Project chat request support for `orchestrator_request`. */
+  readonly project: ProjectRequestHost
+  /** Throws a stale/not-active-brain error unless `sessionId` holds the project's brain lease. */
+  checkLease(sessionId: string): void
+  /** Runs a brain tool inside the project mailbox after checking the lease; optional for legacy hosts. */
+  runWithLease?<T>(sessionId: string, work: () => T | Promise<T>): Promise<T>
+}
+/** Wraps a main-Session brain tool so its lease is checked inside the project mailbox before it mutates state. */
+function guarded<S extends z.ZodType>(host: MainToolsHost, agent: Agent, tool: Tool<S>): Tool<S> {
+  return {
+    ...tool,
+    execute: async (args, signal) => {
+      const run = () => { host.checkLease(agent.id); return tool.execute(args, signal) }
+      return host.runWithLease ? host.runWithLease(agent.id, run) : run()
+    },
+  }
+}
+function mainReadTool(host: MainToolsHost): Tool {
+  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
+  return readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
+    false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal))
+}
+function ticketStatusTool(host: MainToolsHost): Tool {
+  return tool({
+    name: 'orchestrator_ticket_request_status',
+    description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card.',
+    schema: z.object({ ticket_id: z.string() }).strict(),
+    execute: async args => {
+      const reason = host.engine.requestStatus(args.ticket_id) ? 'Asked the worker for a status report' : 'The worker is not waiting; nothing was sent'
+      return routed(host, { reason, ticketId: args.ticket_id })
+    },
+  })
+}
+function evalReadTool(host: MainToolsHost, agent: Agent): Tool {
+  return tool({
+    name: 'orchestrator_eval_read',
+    description: 'Read more of a candidate\'s context, always with its trigger_id: a message or stub whole by message_id, an image by image_id, the root, the parent, a thread page by cursor, or a file or directory by path.',
+    schema: EvalReadSchema,
+    execute: async (read, signal) => host.assessor.read(agent, read, signal),
+  })
 }
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
@@ -152,11 +194,10 @@ function routeTool(host: MainToolsHost): Tool {
   })
 }
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
-export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
-  const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
-  return [
-    readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
-      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
+export function mainTools(host: MainToolsHost, agent: Agent, _role?: SessionRole): Tool[] {
+  const tools: Tool[] = [
+    mainReadTool(host),
+    orchestratorRequestTool(host.project, agent),
     routeTool(host),
     tool({
       name: 'orchestrator_ticket_retry',
@@ -164,15 +205,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       schema: z.object({ ticket_id: z.string() }).strict(),
       execute: async args => routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }),
     }),
-    tool({
-      name: 'orchestrator_ticket_request_status',
-      description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card.',
-      schema: z.object({ ticket_id: z.string() }).strict(),
-      execute: async args => {
-        const reason = host.engine.requestStatus(args.ticket_id) ? 'Asked the worker for a status report' : 'The worker is not waiting; nothing was sent'
-        return routed(host, { reason, ticketId: args.ticket_id })
-      },
-    }),
+    ticketStatusTool(host),
     tool({
       name: 'orchestrator_ticket_note',
       description: 'Tell a ticket\'s worker a fact from other work, such as what another ticket found; it grants no authority.',
@@ -205,12 +238,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       schema: z.object({ trigger_id: z.string() }).strict(),
       execute: async (args, signal) => host.assessor.context(args.trigger_id, signal),
     }),
-    tool({
-      name: 'orchestrator_eval_read',
-      description: 'Read more of a candidate\'s context, always with its trigger_id: a message or stub whole by message_id, an image by image_id, the root, the parent, a thread page by cursor, or a file or directory by path.',
-      schema: EvalReadSchema,
-      execute: async (read, signal) => host.assessor.read(agent, read, signal),
-    }),
+    evalReadTool(host, agent),
     tool({
       name: 'orchestrator_eval_decide',
       description: 'Record the decision of an assessment, as admission describes it, after orchestrator_eval with the same trigger_id.',
@@ -298,4 +326,10 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       },
     }),
   ]
+  return tools.map(tool => guarded(host, agent, tool))
+}
+
+/** Builds an entry project chat Session's restricted tools: request, read and status only, with no routing/decision tools. */
+export function entryTools(host: MainToolsHost, agent: Agent): Tool[] {
+  return [orchestratorRequestTool(host.project, agent), mainReadTool(host), ticketStatusTool(host), evalReadTool(host, agent)]
 }

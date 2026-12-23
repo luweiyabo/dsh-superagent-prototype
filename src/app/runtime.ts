@@ -24,7 +24,7 @@ import { environmentOf, ticketEnvironment, type Variable } from './execution-env
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage } from '../executor/dsh.ts'
 import { isManagedSession, masterSessionId, projectOfSession, ticketOfSession, workerSessionId } from './session-ids.ts'
-import { ticketCard } from './cards.ts'
+import { ticketCard, triggerCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
 import { Store } from './store.ts'
@@ -48,10 +48,13 @@ import type { WorkerScheduler } from './worker-scheduler.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
+import type { SessionRole } from './session-ids.ts'
+import type { ProjectSessionBinding } from './dsh-sessions.ts'
 import { Settings } from './settings.ts'
+import { projectOperatorId, withDshOperator } from './operator.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
-import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { mainTools, entryTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { WorkspaceManager, type WorkspaceRecord } from './workspaces.ts'
 import { ContextGovernor, type ContextCheckpoint, type ContextRollover, type ContextSession, type ContextSnapshot,
@@ -98,6 +101,15 @@ export interface ProjectCellOptions {
     projectSettingsChanged?: (projectId: string, block: SettingsBlock, before: PolicySettings, after: PolicySettings) => void
     /** Serializes host-level settings saves from validation through binding commit. */
     serializeSettingsSave?: <T>(work: () => Promise<T>) => Promise<T>
+    /** Host-owned DSH project chat Session manager hooks (absent on legacy Runtime fixtures). */
+    dshSessions?: {
+      claimRequest(sessionId: string): Promise<{ messageId: string; text: string } | undefined>
+      checkLease(sessionId: string): void
+      runWithLease<T>(sessionId: string, work: () => T | Promise<T>): Promise<T>
+      ensureBrain(projectId: string): Promise<void>
+      bindSession(sessionId: string, cwd: string): ProjectSessionBinding | undefined
+      sessionRole(sessionId: string): SessionRole | undefined
+    }
   }
 }
 
@@ -377,7 +389,8 @@ export class Runtime implements SourceHost {
         get masterId() { return runtime.masterId }, projectId: this.project.id,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket, role) => ticket ? executorTools(this.toolHost, ticket)
+          : role === 'entry' ? entryTools(this.toolHost, agent) : mainTools(this.toolHost, agent, role) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, audit: event => { security.audit(event) }, requestPass: () => { this.passes.request() },
@@ -503,7 +516,8 @@ export class Runtime implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime,
         // A project cell keeps local flows alive even with a blocking GitHub capability problem; only registry status gates passes.
         configured: () => cellOptions ? (this.projectStatus?.() ?? this.project.status) === 'active' : setup.configured(),
-        closing: () => this.closing() })
+        closing: () => this.closing(),
+        ...(cellOptions?.host.dshSessions ? { beforePass: () => cellOptions.host.dshSessions!.ensureBrain(runtime.project.id) } : {}) })
       this.ops = new OpsService({ stateDir: cellOptions ? machine.stateDir : hostStateDir,
         databasePath: join(machine.stateDir, 'orchestrator.sqlite'), store: { db: store.db }, kv: store })
       this.cleanup = new CleanupService({ store: store as never, stateDir: machine.stateDir,
@@ -516,10 +530,22 @@ export class Runtime implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+      const dshSessions = cellOptions?.host.dshSessions
+      const checkLease = (sessionId: string): void => { if (dshSessions) dshSessions.checkLease(sessionId) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
-        quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+        quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } },
+        project: {
+          projectId: this.project.id,
+          store,
+          operatorId: () => projectOperatorId(runtime.store.settings()),
+          claimRequest: sessionId => dshSessions ? dshSessions.claimRequest(sessionId) : Promise.resolve(undefined),
+          submitTrigger: trigger => passes.receive(trigger),
+          card: (trigger, disposition) => triggerCard(trigger, disposition),
+        },
+        checkLease,
+        ...(dshSessions ? { runWithLease: <T>(sessionId: string, work: () => T | Promise<T>) => dshSessions.runWithLease(sessionId, work) } : {}) }
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -529,6 +555,13 @@ export class Runtime implements SourceHost {
   }
   /** Current physical DSH Session ID of the main Session (the logical Router ID stays stable across epochs). */
   get masterId(): string { return this.contextGovernor ? this.contextGovernor.session().physicalSessionId : this.logicalMasterId }
+  /** Pending outbound dsh replies currently held because their target DSH Session is unavailable/archived. */
+  heldReplies(): { id: string; sessionId: string; thread: string; text: string; kind: string }[] {
+    return this.store.receipts.waiting().filter(receipt => receipt.channel.source === 'dsh').map(receipt => ({
+      id: receipt.id, sessionId: receipt.channel.address.sessionId ?? '', thread: receipt.channel.thread,
+      text: receipt.text, kind: receipt.kind,
+    }))
+  }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
@@ -641,6 +674,27 @@ export class Runtime implements SourceHost {
       .some(entry => entry.id.toLowerCase() === operatorId.toLowerCase()) === true
     try { this.security.audit({ action: 'intake.configure', subject: operatorId, outcome: 'ok', detail: { allowed } }) } catch { /* best effort */ }
     return { operatorId, allowed }
+  }
+  /**
+   * Minimal project DSH access bootstrap: ensures the `dsh` Source exists and the project operator is in its
+   * Policy allowlist so direct project chat requests are admitted without waiting for a panel save.
+   */
+  private bootstrapDshAccess(): void {
+    try {
+      const settings = this.store.settings()
+      const operatorId = projectOperatorId(settings)
+      const allowed = settings.policy.sources.dsh?.allowed.some(entry => entry.id.toLowerCase() === operatorId.toLowerCase()) === true
+      if (allowed && settings.sources.dsh !== undefined) return
+      const sources = settings.sources.dsh === undefined
+        ? { ...settings.sources, dsh: { enabled: true, config: {} } } : settings.sources
+      const next = withDshOperator({ ...settings, sources }, operatorId)
+      this.store.atomic(() => {
+        this.store.saveSettings(next, { source: 'internal', policyVersion: '', policyChanged: false, notified: [] })
+        this.security.audit({ action: 'dsh.bootstrap', subject: this.project.id, outcome: 'ok', detail: { operatorId } })
+      })
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not bootstrap dsh Source access for project %s: %s', this.project.id, String(error))
+    }
   }
   private ensureManualRegistered(): void {
     if (this.sources.kind(MANUAL_SOURCE)) return
@@ -777,6 +831,7 @@ export class Runtime implements SourceHost {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI; cells opt in explicitly.
     if (!cellOptions || cellOptions.registerHttp === true) this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     if (cellOptions) await cellOptions.host.ensureProjectEnvironment(this.project)
+    if (cellOptions) this.bootstrapDshAccess()
     const configured = await this.setup.run(this.store.settings())
     if (!configured && !cellOptions) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
@@ -813,6 +868,7 @@ export class Runtime implements SourceHost {
       githubDiagnostics: this.githubDiagnostics,
       contextSnapshotInput: () => runtime.contextSnapshotInput(), snapshotContext: () => runtime.snapshotContext(),
       checkpointContext: reason => runtime.checkpointContext(reason), rolloverMasterSession: next => runtime.rolloverMasterSession(next),
+      heldReplies: () => runtime.heldReplies(),
       intakeService: () => runtime.intakeService(), intakeOutbox: sessionId => runtime.intakeOutbox(sessionId),
       configureIntake: input => runtime.configureIntake(input),
       configureManual: input => runtime.configureManual(input), submitManual: input => runtime.submitManual(input),

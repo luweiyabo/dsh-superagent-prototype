@@ -10,6 +10,8 @@ export interface PassesHost {
   readonly lifetime: AbortSignal
   configured(): boolean
   closing(): boolean
+  /** Optional preparation before a pass runs, such as ensuring the project brain Session/lease is available. */
+  beforePass?(): Promise<void> | void
 }
 
 const now = (): string => new Date().toISOString()
@@ -61,8 +63,9 @@ export class Passes {
     return this.pumpAgain ??= this.pumping.then(next, next)
   }
   private async pumpOnce(): Promise<void> {
-    this.host.effects.kick()
+    await this.host.beforePass?.()
     if (this.host.closing()) return
+    this.host.effects.kick()
     // While processing is paused, the Engine only records the pause on active Evals so they do not expire.
     this.host.engine.evaluateDue()
   }

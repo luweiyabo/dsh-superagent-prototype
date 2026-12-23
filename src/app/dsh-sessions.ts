@@ -1,0 +1,792 @@
+/** DSH project chat Sessions: visible primary, entry Sessions, lease-fenced fallback brain, handoff, and message/turn mapping. */
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-workspace'
+import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { resolve, sep } from 'node:path'
+import { key } from '../core/index.ts'
+import { KV } from '../kv.ts'
+import type { ChannelSendResult } from '../sources/kind.ts'
+import type { OutboundMessage } from '../core/index.ts'
+import type { HostRuntime } from './host.ts'
+import { masterSessionId, projectOfSession, roleOfSession, type SessionRole } from './session-ids.ts'
+import { PROJECT_PRESET, ROUTER_PRESET, createSessionInDirectory } from './sessions.ts'
+import type { Runtime } from './runtime.ts'
+
+export { PROJECT_PRESET }
+
+/** A project chat Session bound to a project; extra visible project Sessions are entries rather than the primary brain. */
+export interface ProjectSessionBinding { projectId: string; sessionId: string; role: 'primary' | 'entry' }
+
+/** The fenced brain lease: one active physical brain Session per project with its handoff epoch and random token. */
+export interface BrainLease {
+  projectId: string
+  logicalMasterId: string
+  activeSessionId: string
+  role: 'primary' | 'fallback'
+  epoch: number
+  leaseToken: string
+}
+
+/** Persisted per-project DSH Session bindings and explicit roles. */
+export interface StoredProjectSessions {
+  primary?: string
+  fallback?: string
+  entries: string[]
+  roles: Record<string, SessionRole>
+}
+
+/** One recorded DSH user message associated with a Session and optionally a turn. */
+export interface StoredSessionMessage { messageId: string; text: string; seq?: number; at: string; turn?: number }
+
+/** One DSH turn's ordered user messages and its current request message. */
+export interface StoredSessionTurn { turn: number; messageIds: string[]; currentMessageId?: string }
+
+/** Persisted user-message/turn mapping for one DSH Session. */
+export interface StoredSessionMessages {
+  messages: Record<string, StoredSessionMessage>
+  turns: Record<string, StoredSessionTurn>
+  currentTurn?: number
+  nextSeq: number
+}
+
+interface DshWorkspaceLike {
+  id: string
+  path: string
+  sessionIds?: readonly string[]
+  attachSession(sessionId: string): Promise<void>
+}
+
+interface WorkspaceRegistryLike {
+  create(path: string, title?: string): Promise<DshWorkspaceLike>
+  resolveByPath?(path: string): Promise<DshWorkspaceLike | undefined>
+  unarchiveSession?(sessionId: string): Promise<void>
+  archiveSession?(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
+  readonly archivedSessionIds?: readonly string[]
+}
+
+const clone = <T>(value: T): T => structuredClone(value)
+const now = (): string => new Date().toISOString()
+
+/**
+ * Owns per-project DSH project chat Sessions and the fenced brain lease. It resolves or creates the visible primary
+ * Session in the project root Workspace, creates/restores the hidden router-preset fallback in the project state
+ * directory, hands the brain lease between them through a serialized project mailbox with checkpoint seeding, checks
+ * leases inside tool execution, maps DSH user messages to turns/triggers, and delivers or holds outbound dsh replies.
+ */
+export class ProjectSessionManager {
+  private readonly ctx: Context
+  private readonly host: HostRuntime
+  private readonly queues = new Map<string, Promise<void>>()
+  private readonly frozen = new Set<string>()
+  private readonly pendingBrain = new Set<string>()
+  private readonly bound = new Map<string, { projectId: string; role: SessionRole }>()
+  private readonly pendingRecords = new Map<string, Promise<void>>()
+  private readonly disposers: (() => void)[] = []
+
+  constructor(options: { context: Context; host: HostRuntime }) {
+    this.ctx = options.context
+    this.host = options.host
+    const disposeEvent = this.ctx.on('session/event', (session, event) => this.onSessionEvent(session, event))
+    if (typeof disposeEvent === 'function') this.disposers.push(disposeEvent)
+    const disposeClaimed = this.ctx.on('agent/inbox/claimed', payload => this.onInboxClaimed(payload))
+    if (typeof disposeClaimed === 'function') this.disposers.push(disposeClaimed)
+    const eventHost = this.ctx as unknown as { on?: (name: string, listener: (payload: { sessionId?: unknown }) => void) => (() => void) | void }
+    const disposeUnarchive = eventHost.on?.('workspace/session-unarchiving', payload => {
+      const projectId = this.projectForSession(String(payload?.sessionId ?? ''))
+      if (!projectId) return
+      setTimeout(() => { void this.replayPending(projectId) }, 0)
+    })
+    if (typeof disposeUnarchive === 'function') this.disposers.push(disposeUnarchive)
+  }
+
+  /** Immediately retries pending dsh outbound receipts for a project, such as after unarchiving its primary Session. */
+  async replayPending(projectId: string): Promise<number> {
+    const cell = this.host.cell(projectId)
+    if (!cell) return 0
+    try { return await cell.outbox.replayPending('dsh') } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not replay held dsh replies for project %s: %s', projectId, String(error))
+      return 0
+    }
+  }
+
+  /** Releases the host-level DSH event listeners owned by the manager. */
+  dispose(): void {
+    for (const dispose of this.disposers.splice(0).reverse()) {
+      try { dispose() } catch { /* Best effort listener removal. */ }
+    }
+  }
+
+  private canonical(path: string): string {
+    try { return realpathSync(path) } catch { return resolve(path) }
+  }
+
+  private queue<T>(projectId: string, work: () => Promise<T> | T): Promise<T> {
+    const previous = this.queues.get(projectId) ?? Promise.resolve()
+    const next = previous.catch(() => { /* Earlier mailbox failure does not block later work. */ }).then(work)
+    const tail = next.then(() => undefined, () => undefined)
+    this.queues.set(projectId, tail)
+    tail.finally(() => { if (this.queues.get(projectId) === tail) this.queues.delete(projectId) })
+    return next
+  }
+
+  private projectForCwd(cwd: string): string | undefined {
+    if (typeof cwd !== 'string' || !cwd) return undefined
+    try {
+      const matched = this.host.registry.matchRoot(cwd)
+      if (matched) return matched.id
+    } catch { /* Registry can be unavailable before ready; fall through to state directories. */ }
+    const candidate = this.canonical(cwd)
+    try {
+      for (const project of this.host.registry.list()) {
+        const dir = this.canonical(this.host.registry.stateDirOf(project.id))
+        if (candidate === dir || candidate.startsWith(`${dir}${sep}`)) return project.id
+      }
+    } catch { /* Best effort resolution. */ }
+    return undefined
+  }
+
+  private projectForSession(sessionId: string): string | undefined {
+    const bound = this.bound.get(sessionId)
+    if (bound) return bound.projectId
+    for (const cell of this.host.cells.values()) {
+      const state = cell.store.get(KV.dsh.sessions)
+      if (state?.primary === sessionId || state?.fallback === sessionId || state?.roles?.[sessionId]) return cell.project.id
+      const lease = cell.store.get(KV.dsh.lease)
+      if (lease?.activeSessionId === sessionId) return cell.project.id
+      if (cell.logicalMasterId === sessionId) return cell.project.id
+    }
+    try {
+      const owner = this.host.entryBindings.find('dsh-session', sessionId)
+      if (owner) return owner
+    } catch { /* Entry bindings may be unavailable before host ready. */ }
+    const parsed = projectOfSession(sessionId)
+    if (parsed) return parsed
+    const cwd = this.ctx.agents.get(sessionId as SessionId)?.session?.header?.cwd
+    if (typeof cwd === 'string' && cwd) {
+      const projectId = this.projectForCwd(cwd)
+      if (projectId) return projectId
+    }
+    return undefined
+  }
+
+  private sessionsState(cell: Runtime): StoredProjectSessions {
+    const stored = cell.store.get(KV.dsh.sessions)
+    return stored ? clone(stored) : { entries: [], roles: {} }
+  }
+
+  private saveSessionsState(cell: Runtime, state: StoredProjectSessions): void {
+    cell.store.atomic(() => { cell.store.set(KV.dsh.sessions, state) })
+  }
+
+  private bindEntryBinding(projectId: string, sessionId: string): void {
+    try {
+      const existing = this.host.entryBindings.list().filter(binding => binding.projectId === projectId)
+      if (existing.some(binding => binding.kind === 'dsh-session' && binding.key === sessionId)) return
+      this.host.entryBindings.claim(projectId, [...existing.map(binding => ({ kind: binding.kind, key: binding.key })),
+        { kind: 'dsh-session', key: sessionId }])
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not bind Session %s to project %s: %s', sessionId, projectId, String(error))
+    }
+  }
+
+  private registry(): WorkspaceRegistryLike | undefined {
+    return (this.ctx as unknown as { workspaceRegistry?: WorkspaceRegistryLike }).workspaceRegistry
+  }
+
+  private archived(sessionId: string): boolean {
+    const archived = this.registry()?.archivedSessionIds
+    return Array.isArray(archived) && archived.includes(sessionId)
+  }
+
+  private async agentExists(sessionId: string): Promise<boolean> {
+    if (this.ctx.agents.get(sessionId as SessionId)) return true
+    try {
+      const found = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
+      return !('error' in found)
+    } catch { return false }
+  }
+
+  private roleOf(sessionId: string): SessionRole | undefined {
+    const bound = this.bound.get(sessionId)
+    if (bound) return bound.role
+    const projectId = this.projectForSession(sessionId)
+    if (!projectId) return undefined
+    const cell = this.host.cell(projectId)
+    if (cell) {
+      const state = cell.store.get(KV.dsh.sessions)
+      if (state?.roles?.[sessionId]) return state.roles[sessionId]
+      if (state?.primary === sessionId) return 'primary'
+      if (state?.fallback === sessionId) return 'fallback'
+    }
+    const parsed = roleOfSession(sessionId)
+    return parsed && projectOfSession(sessionId) === projectId ? parsed : undefined
+  }
+
+  /** Resolves a Session's bound project role, including persisted primary/fallback/entry roles. */
+  sessionRole(sessionId: string): SessionRole | undefined {
+    return this.roleOf(sessionId)
+  }
+
+  /**
+   * Resolves the project owning `cwd` and binds an extra visible project chat Session as an entry Session; the
+   * persisted primary/fallback Sessions keep their brain roles and are never overridden by entry discovery.
+   */
+  bindSession(sessionId: string, cwd: string): ProjectSessionBinding | undefined {
+    if (!sessionId || !cwd) return undefined
+    const projectId = this.projectForCwd(cwd) ?? this.projectForSession(sessionId)
+    if (!projectId) return undefined
+    const cell = this.host.cell(projectId)
+    const parsed = roleOfSession(sessionId)
+    if (!cell) {
+      if (parsed === 'primary' || parsed === 'entry') {
+        const binding = { projectId, sessionId, role: parsed } as ProjectSessionBinding
+        this.bound.set(sessionId, { projectId, role: parsed })
+        return binding
+      }
+      return undefined
+    }
+    const state = this.sessionsState(cell)
+    if (state.primary === sessionId || state.roles[sessionId] === 'primary' || (parsed === 'primary' && projectOfSession(sessionId) === projectId)) {
+      this.bound.set(sessionId, { projectId, role: 'primary' })
+      return { projectId, sessionId, role: 'primary' }
+    }
+    if (state.fallback === sessionId || state.roles[sessionId] === 'fallback') {
+      this.bound.set(sessionId, { projectId, role: 'fallback' })
+      return undefined
+    }
+    if (parsed === 'worker') return undefined
+    if (this.pendingBrain.has(projectId)) return undefined
+    const agent = this.ctx.agents.get(sessionId as SessionId)
+    const preset = agent?.session?.header?.agentPreset
+    const project = (() => { try { return this.host.registry.get(projectId) } catch { return undefined } })()
+    const inRoot = !!project?.rootPath && (() => {
+      const root = this.canonical(project.rootPath), candidate = this.canonical(cwd)
+      return candidate === root || candidate.startsWith(`${root}${sep}`)
+    })()
+    if (parsed === 'entry' || preset === PROJECT_PRESET || inRoot) {
+      if (!state.entries.includes(sessionId)) state.entries.push(sessionId)
+      state.roles[sessionId] = 'entry'
+      this.saveSessionsState(cell, state)
+      this.bound.set(sessionId, { projectId, role: 'entry' })
+      this.bindEntryBinding(projectId, sessionId)
+      return { projectId, sessionId, role: 'entry' }
+    }
+    return undefined
+  }
+
+  /** Returns the current persisted brain lease for a project, if any. */
+  lease(projectId: string): BrainLease | undefined {
+    const cell = this.host.cell(projectId)
+    const lease = cell?.store.get(KV.dsh.lease)
+    return lease ? clone(lease) : undefined
+  }
+
+  private assertLease(projectId: string, sessionId: string): void {
+    const cell = this.host.cell(projectId)
+    if (!cell) throw new Error(`Stale brain lease: project ${projectId} has no loaded cell`)
+    if (this.frozen.has(projectId)) throw new Error(`Stale brain lease: brain handoff is in progress for project ${projectId}`)
+    const lease = cell.store.get(KV.dsh.lease)
+    const active = lease?.activeSessionId ?? cell.contextGovernor.session().physicalSessionId
+    if (sessionId !== active) {
+      throw new Error(`Stale brain lease: Session ${sessionId} is not the active brain for project ${projectId} (active: ${active})`)
+    }
+  }
+
+  /** Throws a stale/not-active-brain error unless `sessionId` currently holds the project's brain lease. */
+  checkLease(sessionId: string): void {
+    const projectId = this.projectForSession(sessionId)
+    if (!projectId) throw new Error(`Stale brain lease: Session ${sessionId} is not an active project brain`)
+    this.assertLease(projectId, sessionId)
+  }
+
+  /** Serializes a main-Session tool call inside the project mailbox and checks its lease before mutating state. */
+  async runWithLease<T>(sessionId: string, work: () => T | Promise<T>): Promise<T> {
+    const projectId = this.projectForSession(sessionId)
+    if (!projectId) throw new Error(`Stale brain lease: Session ${sessionId} is not an active project brain`)
+    return this.queue(projectId, async () => {
+      this.assertLease(projectId, sessionId)
+      return await work()
+    })
+  }
+
+  private async workspaceFor(rootPath: string): Promise<DshWorkspaceLike> {
+    const registry = this.registry()
+    if (!registry) throw new Error('DSH workspace registry is unavailable')
+    const resolved = registry.resolveByPath ? await registry.resolveByPath(rootPath) : undefined
+    if (resolved) return resolved
+    return registry.create(rootPath)
+  }
+
+  private async ensureWorkspaceSession(workspace: DshWorkspaceLike, sessionId: string): Promise<void> {
+    if (workspace.sessionIds?.includes(sessionId)) return
+    try { await workspace.attachSession(sessionId) } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not attach Session %s to workspace %s: %s', sessionId, workspace.id, String(error))
+    }
+  }
+
+  private async createPrimarySession(cell: Runtime, projectId: string, projectName: string, rootPath: string,
+    workspace: DshWorkspaceLike, requested: string): Promise<string> {
+    this.pendingBrain.add(projectId)
+    try {
+      let actual: string
+      try {
+        const created = await this.ctx.sessionController.create({ sessionId: requested as SessionId,
+          workspaceId: workspace.id as never, agentPreset: PROJECT_PRESET })
+        actual = typeof (created as { sessionId?: unknown } | undefined)?.sessionId === 'string'
+          && (created as { sessionId: string }).sessionId ? (created as { sessionId: string }).sessionId : requested
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!/(workspaceId|workspace)/i.test(message) || !/(not support|unsupported|unknown|unexpected|invalid|does not accept)/i.test(message)) throw error
+        actual = await createSessionInDirectory(this.ctx as never, requested as SessionId, rootPath, PROJECT_PRESET)
+      }
+      await this.ensureWorkspaceSession(workspace, actual)
+      this.bound.set(actual, { projectId, role: 'primary' })
+      cell.sessions.setSessionRole(actual, 'primary')
+      await cell.sessions.ensure(actual, rootPath, `${projectName} 项目对话`, 'orchestrator', PROJECT_PRESET)
+      const state = this.sessionsState(cell)
+      state.primary = actual
+      state.entries = state.entries.filter(id => id !== actual)
+      state.roles[actual] = 'primary'
+      this.saveSessionsState(cell, state)
+      this.bindEntryBinding(projectId, actual)
+      return actual
+    } finally {
+      this.pendingBrain.delete(projectId)
+    }
+  }
+
+  private async createFallbackSession(cell: Runtime, projectId: string, requested: string): Promise<string> {
+    this.pendingBrain.add(projectId)
+    try {
+      const stateDir = cell.machine.stateDir
+      const actual = await createSessionInDirectory(this.ctx as never, requested as SessionId, stateDir, ROUTER_PRESET)
+      this.bound.set(actual, { projectId, role: 'fallback' })
+      cell.sessions.setSessionRole(actual, 'fallback')
+      await cell.sessions.ensure(actual, stateDir, 'dsh-superagent fallback brain', 'orchestrator', ROUTER_PRESET)
+      const state = this.sessionsState(cell)
+      state.fallback = actual
+      state.entries = state.entries.filter(id => id !== actual)
+      state.roles[actual] = 'fallback'
+      this.saveSessionsState(cell, state)
+      this.bindEntryBinding(projectId, actual)
+      return actual
+    } finally {
+      this.pendingBrain.delete(projectId)
+    }
+  }
+
+  private async seedFromCheckpoint(cell: Runtime, projectId: string, sessionId: string, checkpointId: string, epoch: number,
+    snapshot: ReturnType<Runtime['snapshotContext']>): Promise<void> {
+    const requestId = key('handoff-context', projectId, sessionId, String(epoch), checkpointId)
+    const payload = JSON.stringify({ kind: 'router_context_restored', checkpoint_id: checkpointId,
+      snapshot: { epoch: snapshot.epoch, policy_version: snapshot.policyVersion, active_tickets: snapshot.activeTickets,
+        pending_questions: snapshot.pendingQuestions, human_constraints: snapshot.humanConstraints,
+        recent_events: snapshot.recentEvents, references: snapshot.references } })
+    await cell.sessions.prompt(sessionId, requestId, payload, 'queue')
+  }
+
+  private async handoffUnlocked(projectId: string, target: { sessionId: string; role: 'primary' | 'fallback' }): Promise<BrainLease> {
+    const cell = this.host.cell(projectId)
+    if (!cell) throw new Error(`Project ${projectId} has no loaded cell for brain handoff`)
+    const sessionId = target.sessionId.trim()
+    if (!sessionId) throw new Error('Brain handoff target sessionId must not be empty')
+    if (target.role !== 'primary' && target.role !== 'fallback') throw new Error(`Invalid brain role: ${String(target.role)}`)
+    const previousLease = cell.store.get(KV.dsh.lease)
+    const previousSession = cell.contextGovernor.session()
+    const oldActive = previousLease?.activeSessionId ?? previousSession.physicalSessionId
+    if (previousLease && previousLease.activeSessionId === sessionId && previousSession.physicalSessionId === sessionId
+      && previousLease.role === target.role) {
+      cell.sessions.setSessionRole(sessionId, target.role)
+      return clone(previousLease)
+    }
+    this.frozen.add(projectId)
+    try {
+      const oldAgent = this.ctx.agents.get(oldActive as SessionId)
+      if (oldAgent && oldActive !== sessionId) {
+        oldAgent.cancel({ kind: 'user' }, { keepInbox: true })
+        await oldAgent.whenIdle().catch(() => { /* The old brain may already be disposed. */ })
+      }
+      const checkpoint = cell.contextGovernor.checkpoint(cell.contextSnapshotInput(), 'brain-handoff')
+      const lease: BrainLease = {
+        projectId,
+        logicalMasterId: cell.logicalMasterId,
+        activeSessionId: sessionId,
+        role: target.role,
+        epoch: (previousLease?.epoch ?? 0) + 1,
+        leaseToken: randomUUID(),
+      }
+      cell.store.atomic(() => {
+        cell.store.set(KV.dsh.lease, lease)
+        const state = this.sessionsState(cell)
+        if (target.role === 'primary') state.primary = sessionId
+        else state.fallback = sessionId
+        state.entries = state.entries.filter(id => id !== sessionId)
+        state.roles[sessionId] = target.role
+        cell.store.set(KV.dsh.sessions, state)
+      })
+      try {
+        await cell.contextGovernor.switchActiveSession(sessionId)
+        cell.sessions.setSessionRole(sessionId, target.role)
+        this.bound.set(sessionId, { projectId, role: target.role })
+        const targetAgent = this.ctx.agents.get(sessionId as SessionId)
+        if (targetAgent) await cell.sessions.adopt(targetAgent)
+        if (oldActive !== sessionId) await this.seedFromCheckpoint(cell, projectId, sessionId, checkpoint.id, lease.epoch, checkpoint.snapshot)
+      } catch (error) {
+        cell.store.atomic(() => {
+          if (previousLease) cell.store.set(KV.dsh.lease, previousLease)
+          else cell.store.delete(KV.dsh.lease)
+        })
+        cell.contextGovernor.restoreSession(previousSession)
+        throw error
+      }
+      try {
+        cell.security.audit({ action: 'brain.handoff', subject: projectId, outcome: 'ok',
+          detail: { from: oldActive, to: sessionId, role: target.role, epoch: lease.epoch } })
+      } catch { /* Audit is best effort. */ }
+      return clone(lease)
+    } finally {
+      this.frozen.delete(projectId)
+    }
+  }
+
+  /** Hands the project brain lease to an existing target Session, freezing work, draining the old agent, checkpointing, committing and activating. */
+  async handoff(projectId: string, target: { sessionId: string; role: 'primary' | 'fallback' }): Promise<BrainLease> {
+    return this.queue(projectId, () => this.handoffUnlocked(projectId, target))
+  }
+
+  private primaryTitle(projectName: string): string {
+    return `${projectName} 项目对话`
+  }
+
+  private async ensurePrimaryUnlocked(projectId: string): Promise<{ sessionId: string; created: boolean }> {
+    let project
+    try { project = this.host.registry.get(projectId) } catch { project = undefined }
+    if (!project) throw new Error(`Unknown project: ${projectId}`)
+    if (project.status === 'archived') throw new Error(`Project is archived: ${projectId}`)
+    if (typeof project.rootPath !== 'string' || !project.rootPath.trim()) {
+      throw new Error(`Project ${projectId} has no rootPath; bind a project directory before opening the project main Session`)
+    }
+    const rootPath = project.rootPath
+    const cell = await this.host.ensureCell(projectId)
+    const workspace = await this.workspaceFor(rootPath)
+    const state = this.sessionsState(cell)
+    const previousLease = cell.store.get(KV.dsh.lease)
+    let sessionId: string | undefined
+    let created = false
+    if (state.primary) {
+      const existing = state.primary
+      let available = false
+      if (this.archived(existing)) {
+        try {
+          await this.registry()?.unarchiveSession?.(existing)
+        } catch (error) {
+          this.ctx.logger.warn('dsh-superagent could not unarchive primary Session %s: %s', existing, String(error))
+        }
+      }
+      if (!this.archived(existing) && await this.agentExists(existing)) available = true
+      if (available) {
+        await this.ensureWorkspaceSession(workspace, existing)
+        this.bound.set(existing, { projectId, role: 'primary' })
+        cell.sessions.setSessionRole(existing, 'primary')
+        await cell.sessions.ensure(existing, rootPath, this.primaryTitle(project.name), 'orchestrator', PROJECT_PRESET)
+        state.entries = state.entries.filter(id => id !== existing)
+        state.roles[existing] = 'primary'
+        this.saveSessionsState(cell, state)
+        this.bindEntryBinding(projectId, existing)
+        sessionId = existing
+      }
+    }
+    if (!sessionId) {
+      const epoch = Math.max(cell.contextGovernor.session().epoch, previousLease?.epoch ?? 0, 1) + 1
+      const requested = projectId === 'default'
+        ? `${cell.logicalMasterId}-primary-${epoch}`
+        : masterSessionId(projectId, epoch, 'primary')
+      sessionId = await this.createPrimarySession(cell, projectId, project.name, rootPath, workspace, requested)
+      created = true
+    }
+    const activeLease = cell.store.get(KV.dsh.lease)
+    const active = activeLease?.activeSessionId ?? cell.contextGovernor.session().physicalSessionId
+    if (active !== sessionId || activeLease?.role !== 'primary' || cell.contextGovernor.session().physicalSessionId !== sessionId) {
+      await this.handoffUnlocked(projectId, { sessionId, role: 'primary' })
+    } else {
+      cell.sessions.setSessionRole(sessionId, 'primary')
+    }
+    const oldFallback = previousLease?.role === 'fallback' ? previousLease.activeSessionId : state.fallback
+    if (oldFallback && oldFallback !== sessionId) {
+      const fallbackAgent = this.ctx.agents.get(oldFallback as SessionId)
+      if (fallbackAgent) {
+        fallbackAgent.cancel({ kind: 'user' }, { keepInbox: true })
+        await fallbackAgent.whenIdle().catch(() => { /* Best effort retirement. */ })
+      }
+      try { await this.registry()?.archiveSession?.(oldFallback, { stopActivity: true }) } catch { /* Best effort retirement of the old fallback brain. */ }
+    }
+    try { await cell.outbox.replayPending('dsh') } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not replay held dsh replies for project %s: %s', projectId, String(error))
+    }
+    return { sessionId, created }
+  }
+
+  /** Opens or creates the visible project primary Session in the project root Workspace, hands it the brain lease, and replays held replies. */
+  async ensurePrimary(projectId: string): Promise<{ sessionId: string; created: boolean }> {
+    return this.queue(projectId, () => this.ensurePrimaryUnlocked(projectId))
+  }
+
+  private async ensureFallbackUnlocked(projectId: string): Promise<string> {
+    const project = this.host.registry.get(projectId)
+    if (!project) throw new Error(`Unknown project: ${projectId}`)
+    if (project.status === 'archived') throw new Error(`Project is archived: ${projectId}`)
+    const cell = await this.host.ensureCell(projectId)
+    const state = this.sessionsState(cell)
+    const previousLease = cell.store.get(KV.dsh.lease)
+    let fallbackId: string | undefined
+    if (state.fallback) {
+      const existing = state.fallback
+      if (this.archived(existing)) {
+        try { await this.registry()?.unarchiveSession?.(existing) } catch (error) {
+          this.ctx.logger.warn('dsh-superagent could not unarchive fallback Session %s: %s', existing, String(error))
+        }
+      }
+      if (!this.archived(existing) && await this.agentExists(existing)) {
+        this.bound.set(existing, { projectId, role: 'fallback' })
+        cell.sessions.setSessionRole(existing, 'fallback')
+        await cell.sessions.ensure(existing, cell.machine.stateDir, 'dsh-superagent fallback brain', 'orchestrator', ROUTER_PRESET)
+        state.entries = state.entries.filter(id => id !== existing)
+        state.roles[existing] = 'fallback'
+        this.saveSessionsState(cell, state)
+        this.bindEntryBinding(projectId, existing)
+        fallbackId = existing
+      }
+    }
+    if (!fallbackId) {
+      const epoch = Math.max(cell.contextGovernor.session().epoch, previousLease?.epoch ?? 0, 1) + 1
+      const requested = projectId === 'default'
+        ? `${cell.logicalMasterId}-fallback-${epoch}`
+        : masterSessionId(projectId, epoch, 'fallback')
+      fallbackId = await this.createFallbackSession(cell, projectId, requested)
+    }
+    const activeLease = cell.store.get(KV.dsh.lease)
+    const active = activeLease?.activeSessionId ?? cell.contextGovernor.session().physicalSessionId
+    if (active !== fallbackId || activeLease?.role !== 'fallback' || cell.contextGovernor.session().physicalSessionId !== fallbackId) {
+      await this.handoffUnlocked(projectId, { sessionId: fallbackId, role: 'fallback' })
+    } else {
+      cell.sessions.setSessionRole(fallbackId, 'fallback')
+    }
+    return fallbackId
+  }
+
+  /** Creates or restores the hidden router-preset fallback brain in the project state directory and leases the brain to it. */
+  async ensureFallback(projectId: string): Promise<string> {
+    return this.queue(projectId, () => this.ensureFallbackUnlocked(projectId))
+  }
+
+  /** Ensures the current brain is available before a pass processes queued work, automatically handing off to the fallback when it is not. */
+  async ensureBrain(projectId: string): Promise<void> {
+    if (!this.host.cell(projectId)) return
+    return this.queue(projectId, async () => {
+      const cell = this.host.cell(projectId)
+      if (!cell) return
+      const lease = cell.store.get(KV.dsh.lease)
+      const active = lease?.activeSessionId ?? cell.contextGovernor.session().physicalSessionId
+      if (!this.archived(active) && await this.agentExists(active)) {
+        if (cell.contextGovernor.session().physicalSessionId !== active && lease) {
+          await cell.contextGovernor.switchActiveSession(active)
+        }
+        return
+      }
+      await this.ensureFallbackUnlocked(projectId)
+    })
+  }
+
+  private messagesKey(sessionId: string) { return KV.dsh.messages(sessionId) }
+
+  private emptyMessages(): StoredSessionMessages { return { messages: {}, turns: {}, nextSeq: 1 } }
+
+  private readMessages(cell: Runtime, sessionId: string): StoredSessionMessages {
+    const stored = cell.store.get(this.messagesKey(sessionId))
+    return stored ? clone(stored) : this.emptyMessages()
+  }
+
+  private writeMessages(cell: Runtime, sessionId: string, state: StoredSessionMessages): void {
+    cell.store.atomic(() => { cell.store.set(this.messagesKey(sessionId), state) })
+  }
+
+  private textOf(message: Pick<UserMessage, 'content'>): string {
+    return message.content.map(block => block.type === 'text' ? block.text : '').join('')
+  }
+
+  private isHumanMessage(message: { source?: { kind?: string } } | undefined): boolean {
+    return message?.source?.kind === 'user'
+  }
+
+  private associate(state: StoredSessionMessages, messageId: string, turn: number): void {
+    const message = state.messages[messageId]
+    if (message) message.turn = turn
+    const record = state.turns[String(turn)] ?? { turn, messageIds: [] }
+    if (!record.messageIds.includes(messageId)) record.messageIds.push(messageId)
+    record.currentMessageId = messageId
+    state.turns[String(turn)] = record
+  }
+
+  private recordMessageSync(cell: Runtime, sessionId: string, messageId: string, text: string, seq?: number, turn?: number): void {
+    const state = this.readMessages(cell, sessionId)
+    const existing = state.messages[messageId]
+    const current = state.currentTurn
+    const assigned = turn ?? existing?.turn ?? current
+    state.messages[messageId] = { messageId, text, at: existing?.at ?? now(),
+      ...(seq !== undefined ? { seq } : {}), ...(assigned !== undefined ? { turn: assigned } : {}) }
+    if (seq !== undefined) state.nextSeq = Math.max(state.nextSeq, seq + 1)
+    if (assigned !== undefined) this.associate(state, messageId, assigned)
+    if (turn !== undefined && (state.currentTurn === undefined || turn > state.currentTurn)) state.currentTurn = turn
+    this.writeMessages(cell, sessionId, state)
+  }
+
+  private onSessionEvent(session: Session, event: { type?: string; data?: unknown; seq?: unknown }): void {
+    const sessionId = String(session.id)
+    if (event?.type === 'turn/start') {
+      const data = event.data as { turn?: unknown } | undefined
+      const turn = Number(data?.turn)
+      if (!Number.isFinite(turn)) return
+      this.mutateMessages(session, sessionId, state => {
+        state.currentTurn = turn
+        const record = state.turns[String(turn)] ?? { turn, messageIds: [] }
+        state.turns[String(turn)] = record
+      })
+      return
+    }
+    if (event?.type !== 'user/message') return
+    const message = event.data as UserMessage | undefined
+    if (!message || !this.isHumanMessage(message)) return
+    const messageId = String(message.id)
+    const text = this.textOf(message)
+    const seq = typeof event.seq === 'number' ? event.seq : undefined
+    this.mutateMessages(session, sessionId, state => {
+      const turn = state.currentTurn
+      const existing = state.messages[messageId]
+      const assigned = existing?.turn ?? turn
+      state.messages[messageId] = { messageId, text, at: existing?.at ?? now(),
+        ...(seq !== undefined ? { seq } : existing?.seq !== undefined ? { seq: existing.seq } : {}),
+        ...(assigned !== undefined ? { turn: assigned } : {}) }
+      if (seq !== undefined) state.nextSeq = Math.max(state.nextSeq, seq + 1)
+      if (assigned !== undefined) this.associate(state, messageId, assigned)
+    })
+  }
+
+  private onInboxClaimed(payload: { agent?: Agent; message?: UserMessage; turn?: number }): void {
+    const agent = payload.agent
+    const message = payload.message
+    if (!agent || !message || !this.isHumanMessage(message)) return
+    const sessionId = String(agent.id)
+    const turn = Number(payload.turn)
+    this.mutateMessages(agent.session, sessionId, state => {
+      const messageId = String(message.id)
+      const existing = state.messages[messageId]
+      const text = this.textOf(message)
+      state.messages[messageId] = { messageId, text, at: existing?.at ?? now(),
+        ...(existing?.seq !== undefined ? { seq: existing.seq } : {}),
+        ...(Number.isFinite(turn) ? { turn } : existing?.turn !== undefined ? { turn: existing.turn } : {}) }
+      if (Number.isFinite(turn)) {
+        this.associate(state, messageId, turn)
+        if (state.currentTurn === undefined || turn > state.currentTurn) state.currentTurn = turn
+      }
+    })
+  }
+
+  private mutateMessages(session: Session | undefined, sessionId: string, mutate: (state: StoredSessionMessages) => void): void {
+    const cwd = typeof session?.header?.cwd === 'string' ? session.header.cwd : undefined
+    const projectId = (cwd ? this.projectForCwd(cwd) : undefined) ?? this.projectForSession(sessionId)
+    if (!projectId) return
+    const cell = this.host.cell(projectId)
+    if (!cell) {
+      const pending = (this.pendingRecords.get(sessionId) ?? Promise.resolve()).then(async () => {
+        const loaded = await this.host.ensureCell(projectId)
+        const state = this.readMessages(loaded, sessionId)
+        mutate(state)
+        this.writeMessages(loaded, sessionId, state)
+      }).catch(() => { /* Session events before cell load are best effort. */ })
+      this.pendingRecords.set(sessionId, pending)
+      void pending.finally(() => { if (this.pendingRecords.get(sessionId) === pending) this.pendingRecords.delete(sessionId) })
+      return
+    }
+    const state = this.readMessages(cell, sessionId)
+    mutate(state)
+    this.writeMessages(cell, sessionId, state)
+  }
+
+  private async resolveMessagesCell(sessionId: string): Promise<Runtime | undefined> {
+    const pending = this.pendingRecords.get(sessionId)
+    if (pending) await pending.catch(() => undefined)
+    const projectId = this.projectForSession(sessionId)
+    if (!projectId) return undefined
+    return this.host.cell(projectId) ?? await this.host.ensureCell(projectId)
+  }
+
+  /** Records a user message for `sessionId`, optionally ordered by its DSH event seq, for later turn/request mapping. */
+  async recordUserMessage(sessionId: string, messageId: string, text: string, seq?: number): Promise<void> {
+    const cell = await this.resolveMessagesCell(sessionId)
+    if (!cell) throw new Error(`Unknown DSH Session for project chat mapping: ${sessionId}`)
+    this.recordMessageSync(cell, sessionId, messageId, text, seq)
+  }
+
+  /** Associates a recorded user message with a DSH turn, making it that turn's current request message. */
+  async recordTurn(sessionId: string, turn: number, messageId: string): Promise<void> {
+    const cell = await this.resolveMessagesCell(sessionId)
+    if (!cell) throw new Error(`Unknown DSH Session for project chat mapping: ${sessionId}`)
+    const state = this.readMessages(cell, sessionId)
+    if (!state.messages[messageId]) state.messages[messageId] = { messageId, text: '', at: now(), turn }
+    state.currentTurn = turn
+    this.associate(state, messageId, turn)
+    this.writeMessages(cell, sessionId, state)
+  }
+
+  /** Returns the current/last user message of the current turn idempotently; queued messages only map once claimed by their turn. */
+  async claimRequest(sessionId: string): Promise<{ messageId: string; text: string } | undefined> {
+    const cell = await this.resolveMessagesCell(sessionId)
+    if (!cell) return undefined
+    const state = this.readMessages(cell, sessionId)
+    const turnNumbers = Object.values(state.turns).map(record => record.turn)
+    const turn = state.currentTurn ?? (turnNumbers.length ? Math.max(...turnNumbers) : undefined)
+    let record = turn !== undefined ? state.turns[String(turn)] : undefined
+    if (!record) {
+      const messages = Object.values(state.messages).filter(message => message.turn === turn)
+      if (!messages.length) return undefined
+      const last = messages.at(-1)!
+      return { messageId: last.messageId, text: last.text }
+    }
+    for (let index = record.messageIds.length - 1; index >= 0; index--) {
+      const messageId = record.messageIds[index]!
+      const message = state.messages[messageId]
+      if (message) return { messageId: message.messageId, text: message.text }
+    }
+    return undefined
+  }
+
+  /** Whether `sessionId` exists and is not archived (available for delivery and brain activation). */
+  async isAvailable(sessionId: string): Promise<boolean> {
+    if (!sessionId || this.archived(sessionId)) return false
+    return this.agentExists(sessionId)
+  }
+
+  /** Delivers an outbound message to a DSH Session idempotently by message id; archived targets hold, missing targets are gone. */
+  async deliverToSession(sessionId: string, message: OutboundMessage): Promise<ChannelSendResult> {
+    if (!sessionId) throw new Error('DSH channel message requires a sessionId address')
+    if (this.archived(sessionId)) return 'held'
+    if (!await this.agentExists(sessionId)) return 'gone'
+    const projectId = this.projectForSession(sessionId)
+    if (!projectId) return 'gone'
+    let cell: Runtime | undefined
+    try { cell = this.host.cell(projectId) ?? await this.host.ensureCell(projectId) } catch { cell = undefined }
+    if (!cell) return 'gone'
+    try {
+      await cell.sessions.prompt(sessionId, message.id, message.text, 'queue')
+      return 'sent'
+    } catch (error) {
+      if (this.archived(sessionId)) return 'held'
+      if (await this.agentExists(sessionId)) throw error
+      return 'gone'
+    }
+  }
+}

@@ -266,6 +266,19 @@ export class ContextGovernor {
     return { from: current.physicalSessionId, to, epoch, at }
   }
 
+  /**
+   * Switches the active physical Session to an explicit Session ID while preserving the logical master identity
+   * and checkpoint history; repeating the current physical ID is a no-op. A different ID increments the epoch.
+   */
+  async switchActiveSession(sessionId: string): Promise<void> {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('Active session ID must not be empty')
+    const trimmed = sessionId.trim()
+    const current = this.readSession()
+    if (trimmed === current.physicalSessionId) return
+    const next: ContextSession = { logicalMasterId: this.logicalMasterId, physicalSessionId: trimmed, epoch: current.epoch + 1 }
+    this.kv.set(this.sessionKey, next)
+  }
+
   /** Restores a previously read Session mapping, used to roll back a failed rollover. */
   restoreSession(session: ContextSession): void {
     if (session.logicalMasterId !== this.logicalMasterId || !session.physicalSessionId || !Number.isInteger(session.epoch) || session.epoch < 1) {

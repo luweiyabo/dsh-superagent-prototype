@@ -320,7 +320,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/setup.ts` | Legacy single-project Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/project-setup.ts` | Per-project `ProjectSetup` capability resolution (GitHub/Feishu optional, authoritative registry repository, no global env mutation), Feishu bot resolution for settings validation, cell account checks with `reloadCell`, and `installHostEnvironment` for the host dispatcher/gitconfig applied once |
 | `src/app/passes.ts` | Passes, the pass scheduler |
-| `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
+| `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them; held messages stay pending and `replayPending` retries them immediately on restoration |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
@@ -334,7 +334,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions: prompt/tool/skill decoration, Session adoption and roles, and worker shell identity wrappers |
+| `src/app/sessions.ts` | Sessions: prompt/tool/skill decoration, Session adoption and role-aware tool/preset selection (primary/fallback/entry/worker), and worker shell identity wrappers |
+| `src/app/dsh-sessions.ts` | `ProjectSessionManager`: per-project DSH project chat Session bindings, visible primary Session in the project root Workspace, hidden router-preset fallback in the project state directory, fenced `BrainLease` mailbox handoff with checkpoint seeding, lease checks, turn/user-message mapping, held/gone delivery decisions, and held reply replay |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
@@ -345,7 +346,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
-| `src/app/tools/main.ts` | The main Session's tools |
+| `src/app/tools/main.ts` | The main Session's tools, lease-guarded brain tools, and the restricted entry Session tool set (`orchestrator_request`, `orchestrator_read`, status and eval read) |
+| `src/app/tools/project.ts` | `orchestrator_request`: claims the current DSH turn's user message and creates an idempotent `dsh` project request Trigger with its candidate/trigger card |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/http.ts` | The legacy `/orchestrator/api` routes for one runtime cell: `stateView`, the route table, request limits and one status per kind of failure |
 | `src/app/http-core.ts` | Shared management HTTP helpers: `RouteError`, bounded JSON body/response writing, loopback same-origin checks, redacted failure mapping, path decoding and route matching |
@@ -488,6 +490,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/worker-scheduler.spec.ts` | Shared worker slots: global and per-project limits, weighted round-robin fairness, abort, idempotent release and refresh |
 | `tests/intake.spec.ts` | Chat Intake clarification/proposal/confirmation, idempotency, rejection, receipts and source kind |
 | `tests/dsh-source.spec.ts` | DSH SourceKind, deterministic triggers, operator settings block with DSH allowlist sync and audit, and held replies |
+| `tests/dsh-entry.spec.ts` | DSH project chat entry: visible primary Session in the project Workspace, idempotent `orchestrator_request`, entry tool restrictions, automatic fallback after archive, lease-fenced handoff and stale tool rejection, checkpoint reopening, held reply retention/replay, queued/steered turn mapping, actual returned Session ID persistence, namespaced reverse lookup, `ContextGovernor.switchActiveSession`, and the `open-main-session` API |
 | `tests/github-diagnostics.spec.ts`, `tests/commands-retry.spec.ts` | GitHub scope/header/error parsing and diagnostics; bounded CLI retry/backoff |
 | `tests/security.spec.ts` | Secret redaction, untrusted content marking, error sanitization, audit persistence and configuration |
 | `tests/metrics.spec.ts`, `tests/watchdog.spec.ts`, `tests/ops.spec.ts` | Metrics/quotas/usage, Watchdog detection/actions, and backup/restore/diagnostics/upgrade checks |
@@ -549,6 +552,7 @@ The main Session has 14 application tools:
 | --- | --- |
 | Read and route | `orchestrator_read`, `orchestrator_route` |
 | Manage Tickets | `orchestrator_ticket_retry`, `orchestrator_ticket_request_status`, `orchestrator_ticket_note` |
+| Submit a project chat request | `orchestrator_request` (primary/fallback/entry Sessions; entry Sessions get only request, read, status and eval-read tools) |
 | Re-evaluate | `orchestrator_trigger_requeue` |
 | Assess proactive work | `orchestrator_eval`, `orchestrator_eval_read`, `orchestrator_eval_decide` |
 | Communicate and unsubscribe | `orchestrator_reply`, `orchestrator_thread_unsubscribe` |
@@ -562,7 +566,9 @@ The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_imag
 
 ### Presets and wait limits
 
-New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or `WORKER_PRESET` for a worker.
+New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`), and visible project chat Sessions use `dsh-superagent-project` (`PROJECT_PRESET`, shown in the preset picker while the router and worker presets stay hidden). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores the role's preset: `ROUTER_PRESET` for the hidden fallback/legacy main, `PROJECT_PRESET` for primary and entry project Sessions, and `WORKER_PRESET` for a worker.
+
+`ProjectSessionManager` owns one fenced brain lease per project. `orchestrator_request` on a primary/entry Session claims the current turn's user message and creates a deterministic `dsh` Trigger; entry Sessions lack routing/decision tools. Primary/fallback tools check the lease inside the project mailbox, so old-brain calls after a handoff fail stale. When a trigger arrives while the primary is archived or gone, `Passes` ensures the hidden fallback brain first; reopening the primary unarchives or recreates it from the latest checkpoint, moves the lease back, retires the fallback, and replays held `dsh` outbox replies idempotently.
 
 The `noWait` guard in `src/app/sessions.ts` refuses main-Session shell commands that invoke `sleep` at a command position, shell `timeoutMs` above 30 seconds, and `job_output` waits above 5 seconds. Reports and job results arrive automatically, so waiting only delays incoming candidates.
 

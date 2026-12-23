@@ -53,7 +53,7 @@ export function TranscriptButton({ sessionId, label, variant = 'ghost' }: { sess
 }
 
 function ProjectsPanel() {
-  const { t, call, notify } = usePanel()
+  const { t, call, notify, openSession } = usePanel()
   const { projects, selectedProjectId, selectProject, reload } = usePanelData()
   const [name, setName] = useState('')
   const [rootPath, setRootPath] = useState('')
@@ -71,6 +71,10 @@ function ProjectsPanel() {
   })
   const action = (id: string, kind: 'pause' | 'resume' | 'archive' | 'restore') =>
     run(() => call('POST projects/:id/action', { id, body: { action: kind } }))
+  const openMain = (id: string) => run(async () => {
+    const opened = await call('POST projects/:id/action', { id, body: { action: 'open-main-session' } })
+    if (opened.sessionId) await openSession(opened.sessionId)
+  })
   const remove = (id: string) => run(() => call('DELETE projects/:id', { id }))
   return <>
     <Row>
@@ -86,6 +90,8 @@ function ProjectsPanel() {
       <Row>
         <Button variant="outline" size="sm" disabled={project.status === 'archived'}
           onClick={() => selectProject(project.id)}>{project.id === selectedProjectId ? t('operationsActive') : t('projectSelect')}</Button>
+        <Button variant="outline" size="sm" disabled={project.status === 'archived' || busy}
+          onClick={() => { void openMain(project.id) }}>{t('projectOpenSession')}</Button>
         {project.status === 'active' && <Button variant="ghost" size="sm" disabled={busy}
           onClick={() => { void action(project.id, 'pause') }}>{t('projectPause')}</Button>}
         {project.status === 'paused' && <Button variant="ghost" size="sm" disabled={busy}

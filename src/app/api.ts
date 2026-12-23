@@ -126,7 +126,8 @@ export interface HostApi {
   'GET projects/:id': { response: ProjectRecord }
   'PATCH projects/:id': { body: ProjectPatch; response: ProjectRecord }
   'DELETE projects/:id': { response: { removed: ProjectRecord } }
-  'POST projects/:id/action': { body: { action: 'pause' | 'resume' | 'archive' | 'restore' }; response: { project: ProjectRecord } }
+  'POST projects/:id/action': { body: { action: 'pause' | 'resume' | 'archive' | 'restore' | 'open-main-session' };
+    response: { project: ProjectRecord; sessionId?: string; created?: boolean } }
   'GET metrics/quota': { response: HostConfig }
   'PUT metrics/quota': { body: HostQuotaPatch; response: HostConfig }
   'GET ops': { response: OpsDiagnostics }

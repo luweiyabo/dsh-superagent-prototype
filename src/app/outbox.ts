@@ -65,6 +65,18 @@ export class Outbox implements OutboxPort {
     store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })
   }
   sent(): Promise<void> { return this.host.effects.idle('reply') }
+  /**
+   * Re-queues pending receipts for `source` (or all pending receipts when omitted) immediately, for example after a
+   * held DSH Session is restored. Replaying is idempotent by message ID and returns how many receipts were retried.
+   */
+  async replayPending(source?: string): Promise<number> {
+    const { store, effects } = this.host
+    const waiting = store.receipts.waiting().filter(receipt => source === undefined || receipt.channel.source === source)
+    if (!waiting.length) return 0
+    store.atomic(() => { for (const receipt of waiting) effects.enqueue('reply', receipt.id, {}) })
+    await effects.idle('reply')
+    return waiting.length
+  }
   private async deliver(id: string): Promise<void> {
     const { store, sources, commands } = this.host
     const receipt = store.receipts.get(id)

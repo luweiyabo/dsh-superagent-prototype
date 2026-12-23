@@ -37,8 +37,8 @@ export interface SessionsHost {
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
-  /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
-  tools(agent: Agent, ticket?: Ticket): Tool[]
+  /** Tools to register on a Session by role: the main Session, an entry Session, or `ticket`'s worker Session. */
+  tools(agent: Agent, ticket?: Ticket, role?: SessionRole): Tool[]
 }
 
 /** Cell-level Session role accessor used by Session adoption and entry management. */
@@ -52,8 +52,9 @@ export interface SessionRoleHost {
  */
 interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
 
-/** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
-export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
+/** The agent presets Executor Sessions, the hidden main/fallback brain, and visible project chat Sessions use. */
+export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router',
+  PROJECT_PRESET = 'dsh-superagent-project'
 /** Session controller and workspace registry surface needed to create a Session in a directory. */
 export interface SessionCreationContext {
   readonly sessionController: Pick<Context['sessionController'], 'create'>
@@ -68,14 +69,21 @@ function unsupportedCwdError(error: unknown): boolean {
   return /\b(cwd|working directory|workspace)\b/i.test(message)
     && /(not support|unsupported|does not accept|not accept|unknown|unrecognized|unexpected|invalid)/i.test(message)
 }
-export async function createSessionInDirectory(ctx: SessionCreationContext, id: SessionId, cwd: string, agentPreset: string): Promise<void> {
+export async function createSessionInDirectory(ctx: SessionCreationContext, id: SessionId, cwd: string, agentPreset: string): Promise<string> {
+  const actual = (result: unknown, requested: string): string => {
+    if (result && typeof result === 'object' && 'sessionId' in result) {
+      const sessionId = (result as { sessionId?: unknown }).sessionId
+      if (typeof sessionId === 'string' && sessionId) return sessionId
+    }
+    return requested
+  }
   try {
-    await ctx.sessionController.create({ sessionId: id, cwd, agentPreset })
+    return actual(await ctx.sessionController.create({ sessionId: id, cwd, agentPreset }), id)
   } catch (error) {
     // Only older DSH versions that reject the `cwd` option fall back to registering a Workspace.
     if (!unsupportedCwdError(error)) throw error
     const workspace = await ctx.workspaceRegistry.create(cwd)
-    await ctx.sessionController.create({ sessionId: id, workspaceId: workspace.id, agentPreset })
+    return actual(await ctx.sessionController.create({ sessionId: id, workspaceId: workspace.id, agentPreset }), id)
   }
 }
 declare module '@deepseek-ai/cordis' {
@@ -148,11 +156,13 @@ export class Sessions implements SessionRoleHost {
   sessionRole(sessionId: string): SessionRole | undefined {
     const explicit = this.roles.get(sessionId)
     if (explicit) return explicit
-    if (sessionId === this.host.masterId) return 'primary'
     const parsed = roleOfSession(sessionId)
-    if (!parsed) return undefined
+    if (parsed && parsed !== 'worker') {
+      if (projectOfSession(sessionId) === this.projectId) return parsed
+    }
+    if (sessionId === this.host.masterId) return 'primary'
     if (parsed === 'worker') return ticketOfSession(sessionId, this.projectId) !== undefined ? 'worker' : undefined
-    return projectOfSession(sessionId) === this.projectId ? parsed : undefined
+    return undefined
   }
   /** Public adoption hook used by HostRuntime's lazy DSH listener to decorate a reopened existing agent. */
   async adopt(agent: Agent): Promise<void> { await this.decorate(agent) }
@@ -178,8 +188,7 @@ export class Sessions implements SessionRoleHost {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const role = this.sessionRole(sessionId), agent = ctx.agents.get(sessionId as SessionId)
         const ticketId = ticketOfSession(sessionId, this.projectId)
-        const ours = role === 'primary' || role === 'fallback' ? ROUTER_PRESET
-          : role === 'worker' && ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
+        const ours = this.presetForRole(role, ticketId)
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -191,21 +200,22 @@ export class Sessions implements SessionRoleHost {
     }))
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', preset?: string): Promise<Agent> {
     const ctx = this.ctx
-    let result = await ctx.sessionController.resolveAgent(id as SessionId)
+    let actualId = id
+    let result = await ctx.sessionController.resolveAgent(actualId as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       // Prefer a session-owned cwd so ticket directories do not become DSH projects/Workspaces.
-      await createSessionInDirectory(ctx, id as SessionId, cwd, role === 'worker' ? WORKER_PRESET : ROUTER_PRESET)
-      result = await ctx.sessionController.resolveAgent(id as SessionId)
+      actualId = await createSessionInDirectory(ctx, id as SessionId, cwd, preset ?? (role === 'worker' ? WORKER_PRESET : ROUTER_PRESET))
+      result = await ctx.sessionController.resolveAgent(actualId as SessionId)
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    await ctx.sessionController.rename({ sessionId: actualId as SessionId, title })
     return result.agent
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
@@ -311,15 +321,27 @@ export class Sessions implements SessionRoleHost {
       binding.disposers.push(agent.ctx.tools.register(definition as never))
     }
   }
+  /** The preset each role keeps when DSH selects another preset for it; legacy default main stays on the router preset. */
+  private presetForRole(role: SessionRole | undefined, ticketId: string | undefined): string | undefined {
+    if (role === 'primary') return this.projectId === 'default' ? ROUTER_PRESET : PROJECT_PRESET
+    if (role === 'entry') return PROJECT_PRESET
+    if (role === 'fallback') return ROUTER_PRESET
+    if (role === 'worker' && ticketId && this.host.store.tickets.get(ticketId)) return WORKER_PRESET
+    return undefined
+  }
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
+    const explicit = this.roles.get(agent.id)
     const parsedRole = roleOfSession(agent.id)
-    const role = parsedRole && projectOfSession(agent.id) === this.projectId ? parsedRole : undefined
-    const master = agent.id === host.masterId || role === 'primary' || role === 'fallback'
-    const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { this.limitSubagent(agent); return }
-    if (master) this.roles.set(agent.id, role ?? 'primary')
+    const inferred = parsedRole && projectOfSession(agent.id) === this.projectId ? parsedRole : undefined
+    const role = explicit ?? (agent.id === host.masterId ? 'primary' : inferred)
+    const master = role === 'primary' || role === 'fallback'
+    const entry = role === 'entry'
+    const ticket = master || entry ? undefined : this.ticketOf(agent)
+    if (!master && !entry && !ticket) { this.limitSubagent(agent); return }
+    if (master) this.roles.set(agent.id, role)
+    else if (entry) this.roles.set(agent.id, 'entry')
     else if (ticket) this.roles.set(agent.id, 'worker')
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
@@ -330,9 +352,9 @@ export class Sessions implements SessionRoleHost {
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
-      const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+      const composed = host.prompts.compose(version.config, master || entry ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
       return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
-    }, ...(master ? { complete: true } : {}) }))
+    }, ...(master || entry ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
       binding.scope = scope
@@ -344,8 +366,8 @@ export class Sessions implements SessionRoleHost {
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding)
-    for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
-    if (master) {
+    for (const tool of host.tools(agent, ticket, role)) register(tool.name, tool.description, tool.schema, tool.execute)
+    if (master || entry) {
       binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
@@ -365,7 +387,8 @@ export class Sessions implements SessionRoleHost {
       const projections = this.ctx.get('sessionProjections') as { stateOf?: (session: Agent['session'], key: string) => unknown } | undefined
       const selected = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session)
         : projections?.stateOf?.(agent.session, 'agentPreset')
-      return (selected ?? agent.session.header.agentPreset) === ROUTER_PRESET
+      const preset = selected ?? agent.session.header.agentPreset
+      return preset === ROUTER_PRESET || preset === PROJECT_PRESET
     } catch { return false }
   }
   /**
