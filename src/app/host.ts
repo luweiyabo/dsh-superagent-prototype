@@ -6,7 +6,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, statSync, statfsSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { HealthBoard } from '../infra/health.ts'
-import { withoutDirectory, workerBin } from '../infra/environment.ts'
+import { agentVariables, withoutDirectory, workerBin } from '../infra/environment.ts'
 import { OperatorIdSchema, SettingsSchema, type Settings } from '../policy.ts'
 import type { SetupProblem } from '../setup.ts'
 import { resolveFeishuCapability, workerProbe, type FeishuBot, type Machine, type Probe } from '../deployment.ts'
@@ -129,6 +129,15 @@ export class HostRuntime extends Service implements SourceHost {
 
   /** Host-level machine configuration shared by project cells, before any project state directory is applied. */
   get hostMachine(): Machine { return this.machine }
+
+  /** Host command environment with agent git variables applied and the worker shim directory excluded from PATH. */
+  commandEnvironment(): Record<string, string | undefined> {
+    const hostStateDir = this.environments?.hostStateDir ?? this.registryStore?.stateDir ?? resolve(this.machine.stateDir)
+    return {
+      ...agentVariables(hostStateDir),
+      PATH: withoutDirectory(process.env.PATH ?? '', workerBin(hostStateDir)),
+    }
+  }
 
   /** Setup problem of the loaded legacy/default cell, if any. */
   get setupProblem(): SetupProblem | undefined { return this.cells.get('default')?.setupProblem }

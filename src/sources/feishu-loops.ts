@@ -69,9 +69,10 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
 export const consumerRetry = (previous: number | undefined, ranMs: number): number =>
   previous === undefined || ranMs >= 60_000 ? 1000 : Math.min(previous * 2, 60_000)
 async function consumeEvents(options: { cli: string; signal: AbortSignal; report: (value: Health) => void;
+  env?: Record<string, string | undefined>;
   onEvent: (input: unknown) => Promise<void | boolean> | void | boolean }): Promise<void> {
   const child = spawn(options.cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
-    { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+    { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...(options.env ?? {}), LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
       LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
   const stdout = createInterface({ input: child.stdout }); const stderr = createInterface({ input: child.stderr })
   let chain = Promise.resolve(); let diagnostic = ''; let ready = false; let failed = false
@@ -145,15 +146,17 @@ async function projectStatusLoop(ctx: SourceContext, signal: AbortSignal): Promi
 }
 
 async function runSharedConsumer(options: { cli: string; bot: FeishuBot; signal: AbortSignal;
+  hostCommandEnv?: Record<string, string | undefined>;
   dispatch: (input: unknown) => Promise<boolean>; report: (value: Health) => void }): Promise<void> {
   let retry: number | undefined
   while (!options.signal.aborted) {
     const began = Date.now()
     try {
-      await consumeEvents({ cli: options.cli, signal: options.signal, report: options.report, onEvent: async input => {
-        if (options.signal.aborted) return true
-        return await options.dispatch(input)
-      } })
+      await consumeEvents({ cli: options.cli, signal: options.signal, report: options.report,
+        ...(options.hostCommandEnv ? { env: options.hostCommandEnv } : {}), onEvent: async input => {
+          if (options.signal.aborted) return true
+          return await options.dispatch(input)
+        } })
     } catch (error) {
       if (!options.signal.aborted) options.report({ state: 'error', detail: String(error) })
     }
@@ -346,6 +349,7 @@ export class FeishuIngress {
       if (this.stopped) return
       const controller = new AbortController()
       const task = runSharedConsumer({ cli: spec.cli, bot, signal: controller.signal,
+        ...(this.host.commandEnvironment ? { hostCommandEnv: this.host.commandEnvironment() } : {}),
         dispatch: input => this.dispatch(botKey, bot, input),
         report: value => this.reportBot(botKey, value) }).catch(error => {
         this.reportBot(botKey, { state: 'error', detail: String(error) })

@@ -4,7 +4,8 @@ import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, fe
   from '../src/sources/feishu.ts'
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
-import { runFeishu } from '../src/sources/feishu-loops.ts'
+import { FeishuIngress, runFeishu } from '../src/sources/feishu-loops.ts'
+import type { SourceHost } from '../src/sources/host.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
@@ -19,9 +20,9 @@ import { testDeployment } from './fixtures/deployment.ts'
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
 import { SetupError, type SetupProblem } from '../src/setup.ts'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 
 const MEMBER = 'ou_alice'
 function host(overrides: Partial<SourceContextDeps> = {}) {
@@ -1160,6 +1161,46 @@ describe('feishu event consumer', () => {
     running = runFeishu(ctx, controller.signal)
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'error', detail: 'WARN the connection was reset' }), until)
     controller.abort(); await running; store.close()
+  }, 20_000)
+  it('uses the process environment when a SourceHost has no commandEnvironment hook', async () => {
+    const originalPath = process.env.PATH
+    try {
+      const fakeBin = join(dir, 'fake-bin')
+      mkdirSync(fakeBin)
+      const pathFile = join(dir, 'consumer-path')
+      writeFileSync(join(fakeBin, 'lark-cli'), `#!/bin/sh
+if [ "$1" = event ]; then
+  echo "$PATH" > '${pathFile}'
+  echo '[event] ready' >&2
+  exec sleep 60
+fi
+echo '{"ok":true,"data":{"chats":[],"items":[],"has_more":false}}'
+`, { mode: 0o755 })
+      const wrapper = join(dir, 'lark-bot')
+      writeFileSync(wrapper, '#!/bin/sh\nexec lark-cli "$@"\n', { mode: 0o755 })
+      const { ctx, health, store } = consumerSource(wrapper, { chats: [] })
+      process.env.PATH = [fakeBin, originalPath ?? ''].join(delimiter)
+      const ingressController = new AbortController()
+      let ingress: Promise<void> | undefined
+      try {
+        const host: SourceHost = {
+          sources: {} as never,
+          context: () => ctx,
+          projects: () => [{ id: 'p1', status: 'active' }],
+          contextFor: async () => ctx,
+          onProjectsChanged: () => () => {},
+        }
+        ingress = new FeishuIngress(host).start(ingressController.signal)
+        await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'ready', detail: 'Listening for bot events' }), until)
+        expect(readFileSync(pathFile, 'utf8').trim()).toBe(process.env.PATH)
+      } finally {
+        ingressController.abort()
+        await ingress
+        store.close()
+      }
+    } finally {
+      process.env.PATH = originalPath
+    }
   }, 20_000)
   it('stops the consumer within five seconds once the Source is off', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })

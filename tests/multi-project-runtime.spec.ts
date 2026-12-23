@@ -369,6 +369,31 @@ describe('HostRuntime project cells', () => {
     expect(snapshot()).toEqual(baseline)
   })
 
+  it('exposes host and cell command environments with the worker shim directory removed from PATH', async () => {
+    const baselinePath = process.env.PATH ?? ''
+    h = await startHostRuntime()
+    const host = h
+    const workerBinDir = join(realpathSync(host.directory), 'worker-bin')
+    const hostGitConfig = join(realpathSync(host.directory), 'worker-gitconfig')
+    expect(process.env.PATH).toBe([workerBinDir, baselinePath].join(delimiter))
+
+    const hostEnv = host.host.commandEnvironment()
+    expect(hostEnv.PATH).toBe(baselinePath)
+    expect(hostEnv.PATH?.split(delimiter)).not.toContain(workerBinDir)
+    expect(hostEnv.GIT_CONFIG_GLOBAL).toBe(hostGitConfig)
+    expect(hostEnv.GIT_CONFIG_NOSYSTEM).toBe('1')
+
+    const project = host.registry.create({ name: 'Command Env', rootPath: host.dir('command-env') })
+    const cell = await host.host.ensureCell(project.id)
+    const cellEnv = cell.setup.commandEnvironment
+    expect(cellEnv.PATH).toBe(baselinePath)
+    expect(cellEnv.PATH?.split(delimiter)).not.toContain(workerBinDir)
+    expect(cellEnv.GIT_CONFIG_GLOBAL).toBe(hostGitConfig)
+    expect(cellEnv.GIT_CONFIG_NOSYSTEM).toBe('1')
+    // Building cell command environments never mutates the host process environment.
+    expect(process.env.PATH).toBe([workerBinDir, baselinePath].join(delimiter))
+  })
+
   it('accepts host source registrations before any cell and routes context to a loaded default cell', async () => {
     h = await startHostRuntime()
     expect(h.host.cells.size).toBe(0)

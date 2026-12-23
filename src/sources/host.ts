@@ -50,6 +50,8 @@ export interface SourceHost {
   registerKind?<C extends Record<string, unknown>>(kind: SourceKind<C>): () => void
   /** Default project receiving direct messages for a resolved Feishu bot key, when one is configured. */
   feishuDefault?(botKey: string): string | undefined
+  /** Host command environment for host-spawned subprocesses, with worker command shims excluded from PATH. */
+  commandEnvironment?(): Record<string, string | undefined>
 }
 /** Display label, URL, and facts (`null` removes a fact) that a Source publishes on a Thread. */
 export interface ThreadDescription { label?: string; url?: string; facts?: Record<string, ThreadFact | null> }

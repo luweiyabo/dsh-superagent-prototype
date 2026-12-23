@@ -21,6 +21,7 @@ import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, FeishuBot, Machine, Probe } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
+import { agentVariables, withoutDirectory, workerBin } from '../infra/environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage } from '../executor/dsh.ts'
 import { masterSessionId, projectOfSession } from './session-ids.ts'
@@ -168,7 +169,13 @@ class ProjectCellSetup implements RuntimeSetup {
       ...(feishu ? { feishu } : {}),
     }
   }
-  get commandEnvironment(): Record<string, string | undefined> { return {} }
+  /** Host command environment with agent git variables applied and the worker shim directory excluded from PATH. */
+  get commandEnvironment(): Record<string, string | undefined> {
+    return {
+      ...agentVariables(this.options.hostStateDir),
+      PATH: withoutDirectory(process.env.PATH ?? '', workerBin(this.options.hostStateDir)),
+    }
+  }
   private feishuCli(settings: PolicySettings): string {
     const entry = settings.sources.feishu
     if (!entry || entry.enabled === false) return ''

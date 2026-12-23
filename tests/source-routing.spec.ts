@@ -1,6 +1,6 @@
 /** Shared source ingress host integration: bindings, atomic settings validation, restore/delete release, per-project GitHub/Feishu routing. */
 import { appendFileSync, chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Commands } from '../src/infra/commands.ts'
 import { Store } from '../src/app/store.ts'
@@ -440,6 +440,78 @@ exit 0`)
     await vi.waitFor(() => expect(host.host.cell(project.id)).toBeDefined(), { timeout: 6000 })
     const reloaded = host.host.cell(project.id)!
     await vi.waitFor(() => expect(reloaded.store.triggers.get(feishuTriggerId('om_wake'))).toBeTruthy(), { timeout: 6000 })
+  }, 30_000)
+
+  it('runs host-side cell command wrappers against real CLIs outside the worker shim directory', async () => {
+    const originalPath = process.env.PATH
+    try {
+      h = await startHostRuntime({ probe: setupProbe })
+      const host = h
+      const workerBinDir = join(host.directory, 'worker-bin')
+      const fakeBin = host.dir('fake-bin')
+      const log = join(host.directory, 'fake-cli.log')
+      program(join(fakeBin, 'gh'), `echo "gh $*" >> '${log}'\necho '{"login":"real-bot","id":7}'`)
+      program(join(fakeBin, 'lark-cli'), `echo "lark-cli $*" >> '${log}'\necho '{"ok":true,"data":{"chats":[],"items":[],"has_more":false}}'`)
+      const ghWrapper = program(join(host.directory, 'gh-agent'), `GH_CONFIG_DIR="${join(host.directory, 'gh-config')}" exec gh "$@"`)
+      const larkWrapper = program(join(host.directory, 'lark-bot'),
+        `export LARKSUITE_CLI_CONFIG_DIR="${join(host.directory, 'lark-config')}"\nexec lark-cli "$@"`)
+      // Add the real CLIs after host installation while the worker shim directory stays first on the host PATH.
+      const hostPath = (process.env.PATH ?? '').split(delimiter)
+      expect(hostPath[0]).toBe(workerBinDir)
+      process.env.PATH = [hostPath[0], fakeBin, ...hostPath.slice(1)].join(delimiter)
+      const project = host.registry.create({ name: 'Command Wrappers', rootPath: host.dir('command-wrappers'), repository: 'acme/widgets' })
+      seedProjectSettings(host, project.id, settings => ({ ...settings, sources: { ...settings.sources,
+        github: { enabled: true, config: { repository: 'acme/widgets', cli: ghWrapper } },
+        feishu: { enabled: true, config: { cli: larkWrapper, chats: [], directMessages: false } } } }))
+      const cell = await host.host.ensureCell(project.id)
+      expect(cell.setup.deployment.github.cli).toBe(ghWrapper)
+      expect(cell.setup.deployment.feishu?.cli).toBe(larkWrapper)
+      expect(cell.setup.commandEnvironment.PATH?.split(delimiter)).not.toContain(workerBinDir)
+      expect(await cell.commands.gh(['api', 'user'])).toEqual({ login: 'real-bot', id: 7 })
+      expect(await cell.commands.lark(['im', '+chat-list'])).toEqual({ chats: [], items: [], has_more: false })
+      const calls = readFileSync(log, 'utf8').trim().split('\n')
+      expect(calls).toEqual(expect.arrayContaining([
+        expect.stringMatching(/^gh api user$/),
+        expect.stringMatching(/^lark-cli im \+chat-list /),
+      ]))
+    } finally {
+      process.env.PATH = originalPath
+    }
+  }, 30_000)
+
+  it('runs the shared Feishu consumer through a wrapper resolving lark-cli outside the worker shim directory', async () => {
+    const originalPath = process.env.PATH
+    try {
+      h = await startHostRuntime({ probe: setupProbe })
+      const host = h
+      const workerBinDir = join(host.directory, 'worker-bin')
+      const fakeBin = host.dir('fake-bin')
+      const runsFile = join(host.directory, 'consumer-runs')
+      program(join(fakeBin, 'lark-cli'), `if [ "$1" = event ]; then
+  echo 1 >> '${runsFile}'
+  echo '[event] ready' >&2
+  exec sleep 60
+fi
+echo '{"ok":true,"data":{"chats":[],"items":[],"has_more":false}}'`)
+      const wrapper = program(join(host.directory, 'lark-bot'),
+        `export LARKSUITE_CLI_CONFIG_DIR="${join(host.directory, 'lark-config')}"\nexec lark-cli "$@"`)
+      // Add the real CLI after host installation while the worker shim directory stays first on the host PATH.
+      const hostPath = (process.env.PATH ?? '').split(delimiter)
+      expect(hostPath[0]).toBe(workerBinDir)
+      process.env.PATH = [hostPath[0], fakeBin, ...hostPath.slice(1)].join(delimiter)
+      const larkRuns = () => existsSync(runsFile) ? readFileSync(runsFile, 'utf8').trim().split('\n').filter(Boolean).length : 0
+      vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ chats: [], items: [], has_more: false } as never)
+      const project = host.registry.create({ name: 'Feishu Wrapper', rootPath: host.dir('feishu-wrapper') })
+      mountPlugin(applyFeishu, host)
+      seedProjectSettings(host, project.id, settings => ({ ...settings, sources: { ...settings.sources,
+        feishu: { enabled: true, config: { cli: wrapper, chats: [{ chatId: 'oc_wrapper', listen: 'mentions' }], directMessages: false } } } }))
+      const cell = await host.host.ensureCell(project.id)
+      await vi.waitFor(() => expect(larkRuns()).toBe(1), { timeout: 6000 })
+      await vi.waitFor(() => expect(cell.health.feishu).toMatchObject({ state: 'ready', detail: 'Listening for bot events' }), { timeout: 6000 })
+      expect(cell.health.feishu?.detail).not.toContain('SUPERAGENT_PROJECT_ID')
+    } finally {
+      process.env.PATH = originalPath
+    }
   }, 30_000)
 
   it('starts one Feishu consumer for a resolved bot shared by two CLI wrappers, routes live events to the owning cell, and stops it after archive', async () => {
