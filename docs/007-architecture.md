@@ -401,6 +401,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/workspaces.ts` | Superagent Workspace registry, lifecycle, isolated state directories, and export/import |
 | `src/app/projects.ts` | The host project registry: project records, canonical root and repository bindings, lifecycle actions, and project state directories |
 | `src/app/host-config.ts` | The host configuration store: global worker limit and budget settings in `host-config.json` |
+| `src/app/worker-scheduler.ts` | `WorkerScheduler`: the shared worker-slot pool with global and per-project limits, weighted round-robin waiters, abortable waits and `refresh` |
 | `src/app/intake.ts` | Operator-only Chat Intake sessions, proposals, deterministic confirmation, and idempotent Trigger submission |
 | `src/app/security.ts` | Secret redaction, untrusted-content markers, sanitized errors, and bounded audit log |
 | `src/app/github-diagnostics.ts` | GitHub token scopes, push/notifications mode, rate limits, and network error diagnostics |
@@ -463,6 +464,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/workspaces.spec.ts` | Workspace registry persistence, isolated directories, lifecycle, export/import, and idempotence |
 | `tests/projects.spec.ts` | Project registry persistence, canonical root matching, root and repository uniqueness, lifecycle, and removal |
 | `tests/host-config.spec.ts` | Host configuration defaults, validation and persistence |
+| `tests/worker-scheduler.spec.ts` | Shared worker slots: global and per-project limits, weighted round-robin fairness, abort, idempotent release and refresh |
 | `tests/intake.spec.ts` | Chat Intake clarification/proposal/confirmation, idempotency, rejection, receipts and source kind |
 | `tests/github-diagnostics.spec.ts`, `tests/commands-retry.spec.ts` | GitHub scope/header/error parsing and diagnostics; bounded CLI retry/backoff |
 | `tests/security.spec.ts` | Secret redaction, untrusted content marking, error sanitization, audit persistence and configuration |
