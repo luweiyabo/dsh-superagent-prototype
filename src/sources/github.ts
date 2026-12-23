@@ -10,7 +10,7 @@ import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddres
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
 import { observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
-import { health, sourceContext, type Health, type SourceContext } from './host.ts'
+import { health, sourceContext, type Health, type SourceContext, type SourceHost } from './host.ts'
 import { KV } from '../kv.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import type { Localized, SourceKind } from './kind.ts'
@@ -107,13 +107,117 @@ export const githubKind: SourceKind<GithubConfig> = {
     cli: { zh: `当前账号 @${deployment.github.login}`, en: `Current account @${deployment.github.login}` },
   } : {},
 }
+interface GithubProjectLoop { ctx: SourceContext; controller: AbortController; task: Promise<unknown> }
+
+/**
+ * Host-wide GitHub ingress: runs one polling loop per non-archived project cell context through the host's
+ * `projects`/`contextFor`/`onProjectsChanged` hooks, restarting a loop when its cell context changes and stopping
+ * it when the project is archived, deleted or its GitHub Source disabled. Paused projects keep polling so the cell
+ * pause gate records triggers without evaluating them.
+ */
+export class GithubIngress {
+  private readonly loops = new Map<string, GithubProjectLoop>()
+  private readonly tasks = new Set<Promise<unknown>>()
+  private timer?: ReturnType<typeof setTimeout>
+  private refreshing?: Promise<void>
+  private dirty = false
+  private stopped = false
+
+  constructor(private readonly host: SourceHost) {}
+
+  /** Starts listening for host changes and resolves after shutdown has stopped every project loop. */
+  start(signal: AbortSignal): Promise<void> {
+    return new Promise<void>(resolve => {
+      let finished = false
+      const dispose = this.host.onProjectsChanged?.(() => { this.schedule() }) ?? (() => {})
+      const finish = (): void => {
+        if (finished) return
+        finished = true
+        this.stopped = true
+        if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+        dispose()
+        for (const loop of this.loops.values()) loop.controller.abort()
+        this.loops.clear()
+        const pending = [...this.tasks, ...(this.refreshing ? [this.refreshing] : [])]
+        void Promise.allSettled(pending).then(() => resolve())
+      }
+      if (signal.aborted) { finish(); return }
+      signal.addEventListener('abort', finish, { once: true })
+      this.schedule()
+    })
+  }
+
+  private schedule(): void {
+    if (this.stopped) return
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = setTimeout(() => { this.timer = undefined; void this.refresh() }, 0)
+  }
+
+  private track(task: Promise<unknown>): void {
+    this.tasks.add(task)
+    void task.finally(() => { this.tasks.delete(task) })
+  }
+
+  private refresh(): Promise<void> {
+    if (this.stopped) return Promise.resolve()
+    if (this.refreshing) { this.dirty = true; return this.refreshing }
+    const run = this.recompute().catch(() => { /* Source health entries carry failures; ingress remains available. */ }).finally(() => {
+      this.refreshing = undefined
+      if (this.dirty && !this.stopped) { this.dirty = false; void this.refresh() }
+    })
+    this.refreshing = run
+    return run
+  }
+
+  private async recompute(): Promise<void> {
+    const projects = (this.host.projects?.() ?? []).filter(project => project.status === 'active' || project.status === 'paused')
+    const entries = new Map<string, { ctx: SourceContext; enabled: boolean }>()
+    for (const project of projects) {
+      if (this.stopped) return
+      let ctx: SourceContext
+      try { ctx = await this.host.contextFor!(project.id, githubKind) } catch { continue }
+      try { await ctx.ready } catch { continue }
+      if (this.stopped) return
+      let enabled = false
+      try { enabled = ctx.config<GithubConfig>(SOURCE) !== undefined } catch { enabled = false }
+      entries.set(project.id, { ctx, enabled })
+    }
+    if (this.stopped) return
+    for (const [projectId, loop] of [...this.loops]) {
+      const entry = entries.get(projectId)
+      if (!entry?.enabled || entry.ctx !== loop.ctx || loop.controller.signal.aborted) {
+        loop.controller.abort()
+        this.loops.delete(projectId)
+        if (entry && !entry.enabled) {
+          try { entry.ctx.report('github', health('paused', 'sourceOff')) } catch { /* Best effort health update. */ }
+        }
+      }
+    }
+    for (const [projectId, entry] of entries) {
+      if (!entry.enabled || this.loops.has(projectId)) continue
+      const controller = new AbortController()
+      const ctx = entry.ctx
+      const task = watch(ctx, controller.signal).catch((error: unknown) => {
+        try { ctx.report('github', { state: 'error', detail: String(error) }) } catch { /* Best effort health update. */ }
+      })
+      this.track(task)
+      this.loops.set(projectId, { ctx, controller, task })
+    }
+  }
+}
+
 export const name = 'dsh-superagent-github'
 export const inject = ['orchestrator']
 export function apply(ctx: Context): void {
-  ctx.effect(() => ctx.orchestrator.sources.register(githubKind), 'github: source kind')
+  const host = ctx.orchestrator
+  ctx.effect(() => host.registerKind ? host.registerKind(githubKind) : host.sources.register(githubKind), 'github: source kind')
   ctx.effect(() => {
-    const source = sourceContext(ctx.orchestrator, githubKind)
     const controller = new AbortController()
+    if (typeof host.projects === 'function' && typeof host.contextFor === 'function' && typeof host.onProjectsChanged === 'function') {
+      const running = new GithubIngress(host).start(controller.signal)
+      return async () => { controller.abort(); await running }
+    }
+    const source = sourceContext(host, githubKind)
     // Unhandled rejections terminate the DSH process, so a failure escaping the polling loop is reported as source health instead.
     const running = watch(source, controller.signal)
       .catch((error: unknown) => { source.report('github', { state: 'error', detail: String(error) }) })

@@ -308,7 +308,11 @@ export type Host = Awaited<ReturnType<typeof startRuntime>>
  * DSH session/workspace/archive mocks, and a running `HostRuntime`. Helpers create project directories and load cells;
  * `originalPath` is the host process PATH after the shared host environment was installed.
  */
-export async function startHostRuntime(options: { seed?: (directory: string) => void } = {}) {
+export async function startHostRuntime(options: {
+  seed?: (directory: string) => void
+  /** Answers a project setup probe argv, as the host's worker subprocess would. */
+  probe?: (argv: readonly string[]) => string | Promise<string>
+} = {}) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'orchestrator-host-runtime-')))
   options.seed?.(directory)
   const agents = new Map<string, FakeAgent>()
@@ -477,8 +481,12 @@ export async function startHostRuntime(options: { seed?: (directory: string) => 
     register: vi.fn((route: { handler: HttpHandler }) => { http = route.handler; return () => { http = undefined } }),
   }
   const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
-    const readerOf = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
-    return { done: Promise.resolve({ exitCode: 0, signal: null }), collected: { stdout: readerOf(''), stderr: readerOf('') } }
+    let stdout = ''
+    const stdoutReader = { readFrom: () => ({ text: stdout, nextOffset: stdout.length, lossy: false }) }
+    const stderr = { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) }
+    const answer = options.probe ? options.probe([...spec.argv]) : ''
+    const done = Promise.resolve(answer).then(text => { stdout = text; return { exitCode: 0, signal: null } })
+    return { done, collected: { stdout: stdoutReader, stderr } }
   }) }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)

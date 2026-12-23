@@ -314,10 +314,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/memory.ts` | `MemoryRepositories`: the Store's repositories in memory, in the Store's order and with its nested rollback, for domain tests |
 | `src/core/index.ts` | The core's exports |
 | `src/app/runtime.ts` | The Runtime composition root for legacy single-project mode and one project cell, with project-scoped Session IDs, scheduler lease wiring, and its start and stop |
-| `src/app/host.ts` | `HostRuntime`: shared host lifecycle, migration-before-ready, project registry/host config, lazy cell load/unload with active-work guard and error isolation, host-level DSH Session listeners and adoption (including project state-dir cwd mapping), project actions, scheduler wiring and waiter cancellation, host environment install/restore, and temporary SourceHost facade |
+| `src/app/host.ts` | `HostRuntime`: shared host lifecycle, migration-before-ready, project registry/host config, host-level entry binding store and sync with project actions/settings, lazy cell load/unload with active-work guard and error isolation, host-level DSH Session listeners and adoption (including project state-dir cwd mapping), project actions, scheduler wiring and waiter cancellation, host environment install/restore, `projects`/`contextFor`/`onProjectsChanged`/`registerKind` hooks, and legacy SourceHost facade |
+| `src/app/entry-bindings.ts` | Host-level atomic `EntryBindingStore` for GitHub repositories, Feishu chats/wildcards/direct messages and DSH sessions, with normalized keys, conflict validation, per-bot Feishu defaults, and 0600 atomic persistence |
 | `src/app/session-ids.ts` | Project-namespaced DSH Session IDs (legacy/default and `superagent-`/namespaced worker formats), reverse lookup, ownership checks and role inference |
 | `src/app/setup.ts` | Legacy single-project Setup, and `setupChanged`, whether a save changes a field setup reads |
-| `src/app/project-setup.ts` | Per-project `ProjectSetup` capability resolution (GitHub/Feishu optional, authoritative registry repository, no global env mutation), cell account checks with `reloadCell`, and `installHostEnvironment` for the host dispatcher/gitconfig applied once |
+| `src/app/project-setup.ts` | Per-project `ProjectSetup` capability resolution (GitHub/Feishu optional, authoritative registry repository, no global env mutation), Feishu bot resolution for settings validation, cell account checks with `reloadCell`, and `installHostEnvironment` for the host dispatcher/gitconfig applied once |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
@@ -327,7 +328,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/effects.ts` | Effects |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
-| `src/app/settings.ts` | Settings; setup-read account changes reload the cell through `reloadCell` when provided, otherwise restart the plugin |
+| `src/app/settings.ts` | Settings; optional `validateSettings` binding validation runs before persist and `settingsSaved` refreshes host bindings/ingress; setup-read account changes reload the cell through `reloadCell` when provided, otherwise restart the plugin |
 | `src/app/operator.ts` | Project operator identity, `DEFAULT_OPERATOR_ID`, and `withDshOperator` synchronization of the DSH Source allowlist |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
@@ -364,16 +365,17 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
 | `src/sources/kind.ts` | The `SourceKind` protocol |
 | `src/sources/registry.ts` | `SourceRegistry` |
-| `src/sources/host.ts` | `SourceHost`, `SourceContext`, `Health`, `health` and the fixed health texts |
+| `src/sources/host.ts` | `SourceHost` (including optional multi-project `projects`/`contextFor`/`onProjectsChanged`/`registerKind`/`feishuDefault` hooks), `SourceContext`, `Health`, `health` and the fixed health texts |
+| `src/sources/feishu-router.ts` | `FeishuRouter`: groups resolved Feishu bots into shared consumers (one per bot key across CLI wrappers), routes explicit chats/wildcards/direct messages, reports cross-project conflicts, and excludes archived projects |
 | `src/sources/poll.ts` | What GitHub and Feishu polling share: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
-| `src/sources/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: a poll round of notifications, the pull requests of open Tickets with their CI, and subscribed Threads |
+| `src/sources/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: a poll round of notifications, the pull requests of open Tickets with their CI, and subscribed Threads; host mode runs `GithubIngress` per-project loops via the optional SourceHost hooks with legacy fallback |
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
 | `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
 | `src/sources/github-channel.ts` | The GitHub Channel: comments and review thread replies, `sent` or `gone` |
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
-| `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
+| `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch`; host mode uses `FeishuIngress`, legacy mode falls back to `runFeishu` |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
-| `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
+| `src/sources/feishu-loops.ts` | The Feishu loops: shared event consumer primitive, host-wide `FeishuIngress` with one consumer per resolved bot and per-project history/chat-name/thread loops, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
@@ -433,6 +435,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
+| `tests/entry-bindings.spec.ts` | `EntryBindingStore`: atomic claim/release, lowercase repository lookup, conflict atomicity, 0600 persistence, wildcard/explicit conflicts, Feishu DM defaults, dsh-session bindings and validation |
+| `tests/feishu-router.spec.ts` | `FeishuRouter`: resolved-bot consumer grouping across CLI wrappers, explicit/wildcard precedence and conflicts, archived release, paused retention, DM defaults/conflicts, unbound routes and catch-all chats |
+| `tests/source-routing.spec.ts` | Shared source ingress on `HostRuntime`: atomic Feishu settings conflict rejection, binding claims/release, restore conflict and reclaim, delete/archive cleanup, authoritative registry repository and reload, per-project GitHub routing/pause/archive, shared Feishu consumer routing/live events/unbound drops/stop |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |

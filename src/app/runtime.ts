@@ -19,7 +19,7 @@ import { Engine, UserError, key, reasonText, runningAssignment, ticketStage, typ
 import { allowedSender, policyVersion, settingsPolicy, type Settings as PolicySettings, type SettingsBlock } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
-import type { Deployment, Machine, Probe } from '../deployment.ts'
+import type { Deployment, FeishuBot, Machine, Probe } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage } from '../executor/dsh.ts'
@@ -87,6 +87,13 @@ export interface ProjectCellOptions {
     ensureProjectEnvironment: (project: ProjectRecord) => Promise<void>
     /** Current registry status of the project; omitted by direct callers, which fall back to `project.status`. */
     projectStatus?: () => ProjectRecord['status']
+    /** Current authoritative repository from the host registry. */
+    repository?: () => string | undefined
+    /** Validates host-level entry bindings for a candidate project settings save before it is persisted. */
+    validateSourceSave?: (projectId: string, block: SettingsBlock, current: PolicySettings, candidate: PolicySettings,
+      feishuBot: FeishuBot | undefined) => void | Promise<void>
+    /** Notifies the host after a project settings block was saved so bindings and ingress can refresh. */
+    projectSettingsChanged?: (projectId: string, block: SettingsBlock, before: PolicySettings, after: PolicySettings) => void
   }
 }
 
@@ -103,6 +110,8 @@ interface RuntimeSetup {
   checkAccounts(block: SettingsBlock, settings: PolicySettings): Promise<void>
   blockCommands(blocked: readonly string[]): Promise<void>
   restore(): void
+  /** Resolves the Feishu bot capability for candidate settings without requiring a cell reload. */
+  resolveFeishuBot?(settings: PolicySettings): Promise<FeishuBot | undefined>
 }
 
 interface ProjectCellSetupOptions {
@@ -111,6 +120,8 @@ interface ProjectCellSetupOptions {
   probe: Probe
   machine: Machine
   reload: () => void
+  /** Authoritative repository from the host registry at cell creation. */
+  repository?: string
 }
 
 /**
@@ -122,8 +133,10 @@ class ProjectCellSetup implements RuntimeSetup {
   feishuProblem?: SetupProblem
   private readonly setup: ProjectSetup
   private result?: ProjectSetupResult
+  private feishuInput?: string
   constructor(private readonly options: ProjectCellSetupOptions) {
-    this.setup = new ProjectSetup({ hostStateDir: options.hostStateDir, project: options.project, probe: options.probe })
+    this.setup = new ProjectSetup({ hostStateDir: options.hostStateDir, project: options.project, probe: options.probe,
+      ...(options.repository !== undefined ? { repository: options.repository } : {}) })
   }
   configured(): boolean { return this.result?.configured === true }
   get deployment(): Deployment {
@@ -131,17 +144,29 @@ class ProjectCellSetup implements RuntimeSetup {
     const { github, feishu } = this.result.capabilities
     return {
       ...this.options.machine,
-      repository: github?.repository ?? this.options.project.repository ?? '',
+      repository: github?.repository ?? this.options.repository ?? this.options.project.repository ?? '',
       github: { cli: github?.cli ?? '', login: github?.login ?? '', noreply: github?.noreply ?? '' },
       ...(feishu ? { feishu } : {}),
     }
   }
   get commandEnvironment(): Record<string, string | undefined> { return {} }
+  private feishuCli(settings: PolicySettings): string {
+    const entry = settings.sources.feishu
+    if (!entry || entry.enabled === false) return ''
+    return typeof entry.config.cli === 'string' ? entry.config.cli.trim() : ''
+  }
   async run(settings: PolicySettings): Promise<boolean> {
     const result = this.result = await this.setup.run(settings)
+    this.feishuInput = this.feishuCli(settings)
     this.problem = result.problem
     this.feishuProblem = result.feishuProblem
     return result.configured
+  }
+  async resolveFeishuBot(settings: PolicySettings): Promise<FeishuBot | undefined> {
+    const cli = this.feishuCli(settings)
+    if (!cli) return undefined
+    if (this.feishuInput === cli && this.result?.capabilities.feishu) return this.result.capabilities.feishu
+    return this.setup.resolveFeishuBot(settings)
   }
   /** Refuses a setup check while healthy, as legacy Setup does; otherwise schedules a cell reload. */
   check(): void {
@@ -289,7 +314,7 @@ export class Runtime implements SourceHost {
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const setup = this.setup = cellOptions
         ? new ProjectCellSetup({ hostStateDir, project: this.project, probe: cellOptions.host.setup.probe, machine,
-          reload: () => { this.scheduleReload() } })
+          repository: cellOptions.host.repository?.() ?? this.project.repository, reload: () => { this.scheduleReload() } })
         : new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
@@ -352,7 +377,30 @@ export class Runtime implements SourceHost {
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, audit: event => { security.audit(event) }, requestPass: () => { this.passes.request() },
-        ...(cellOptions ? { reloadCell: () => { this.scheduleReload() } } : {}) })
+        ...(cellOptions ? {
+          reloadCell: () => { this.scheduleReload() },
+          validateSettings: async (block, current, candidate) => {
+            if (block === 'source:github') {
+              const authoritative = cellOptions.host.repository?.() ?? this.project.repository
+              if (authoritative) {
+                const repositoryOf = (settings: PolicySettings) =>
+                  String((settings.sources.github?.config as Record<string, unknown> | undefined)?.repository ?? '').trim()
+                if (repositoryOf(candidate) !== repositoryOf(current)) {
+                  throw new UserError('repositoryReadOnly', { repository: authoritative })
+                }
+              }
+            }
+            const bot = block === 'source:feishu' ? await this.setup.resolveFeishuBot?.(candidate) : undefined
+            try {
+              await cellOptions.host.validateSourceSave?.(this.project.id, block, current, candidate, bot)
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error)
+              if (/conflict/i.test(message)) throw new UserError('bindingConflict', { detail: message.replace(/^Entry binding conflict:\s*/i, '') })
+              throw error
+            }
+          },
+          settingsSaved: (block, before, after) => { cellOptions.host.projectSettingsChanged?.(this.project.id, block, before, after) },
+        } : {}) })
       // In cell mode the shared host scheduler enforces the registry project and host global limits; legacy mode retains local limits.
       const maxWorkers = cellOptions ? undefined : () => {
         const base = store.settings().executor.maxWorkers

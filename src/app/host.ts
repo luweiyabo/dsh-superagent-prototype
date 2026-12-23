@@ -3,22 +3,27 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { realpathSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { HealthBoard } from '../infra/health.ts'
-import { SettingsSchema } from '../policy.ts'
+import { withoutDirectory, workerBin } from '../infra/environment.ts'
+import { SettingsSchema, type Settings } from '../policy.ts'
 import type { SetupProblem } from '../setup.ts'
-import { workerProbe, type Machine, type Probe } from '../deployment.ts'
+import { resolveFeishuCapability, workerProbe, type FeishuBot, type Machine, type Probe } from '../deployment.ts'
+import { EntryBindingStore, type EntryBindingInput } from './entry-bindings.ts'
 import { HostConfigStore } from './host-config.ts'
 import { migrateLegacyProjects } from './project-migration.ts'
 import { ProjectEnvironmentStore } from './project-env.ts'
 import { ProjectRegistry, type ProjectRecord } from './projects.ts'
 import { installHostEnvironment } from './project-setup.ts'
 import { Runtime, type ProjectCellOptions } from './runtime.ts'
+import { Store } from './store.ts'
 import { WorkerScheduler } from './worker-scheduler.ts'
 import type { SourceHost, SourceContext } from '../sources/host.ts'
 import type { SourceKind } from '../sources/kind.ts'
 import { SourceRegistry } from '../sources/registry.ts'
+import { feishuKind } from '../sources/feishu.ts'
+import { feishuBotKey } from '../sources/feishu-router.ts'
 
 /**
  * Host-level composition root shared by every project. Its `ready` promise migrates legacy state before constructing the
@@ -44,10 +49,14 @@ export class HostRuntime extends Service implements SourceHost {
   private readonly reloading = new Map<string, Promise<Runtime | undefined>>()
   private readonly hostKinds = new Map<string, SourceKind>()
   private readonly cellKindDisposers = new Map<string, Map<string, () => void>>()
+  private readonly projectChangedListeners = new Set<() => void>()
+  private readonly projectFeishuBots = new Map<string, FeishuBot | undefined>()
+  private readonly cellContexts = new Map<string, { cell: Runtime; kinds: Map<string, SourceContext> }>()
   private readonly disposeAgentCreated: () => void
   private readonly disposeSessionCreated: () => void
   private registryStore?: ProjectRegistry
   private hostConfigStore?: HostConfigStore
+  private bindingsStore?: EntryBindingStore
   private environments?: ProjectEnvironmentStore
   private probe?: Probe
   private restoreEnvironment?: () => void
@@ -98,6 +107,12 @@ export class HostRuntime extends Service implements SourceHost {
   /** Feishu setup problem of the loaded legacy/default cell, if any. */
   get feishuProblem(): SetupProblem | undefined { return this.cells.get('default')?.feishuProblem }
 
+  /** Host-level atomic entry bindings; available after `ready` resolves. */
+  get entryBindings(): EntryBindingStore {
+    if (!this.bindingsStore) throw new Error('HostRuntime is not ready')
+    return this.bindingsStore
+  }
+
   private async initialize(): Promise<void> {
     const stateDir = resolve(this.machine.stateDir)
     // Migration must finish before the registry is constructed; a failure rejects ready instead of starting empty.
@@ -105,6 +120,8 @@ export class HostRuntime extends Service implements SourceHost {
     this.registryStore = new ProjectRegistry({ stateDir, onChange: () => { this.registryChanged() } })
     this.hostConfigStore = new HostConfigStore({ stateDir, onChange: () => { this.scheduler.refresh() } })
     this.environments = new ProjectEnvironmentStore({ hostStateDir: stateDir })
+    this.bindingsStore = new EntryBindingStore({ stateDir, onChange: () => { this.notifyProjectsChanged() } })
+    this.reconcileRegistryBindings()
     await this.ensureHostEnvironment()
     this.initialized = true
     const legacy = this.registryStore.get('default')
@@ -115,15 +132,59 @@ export class HostRuntime extends Service implements SourceHost {
         this.ctx.logger.warn('dsh-superagent could not load the default project cell: %s', String(error))
       }
     }
+    this.notifyProjectsChanged()
   }
 
-  /** Refreshes shared capacity and cancels or restores project waiters when registry records change. */
+  /** Refreshes shared capacity, updates bindings and reloads cells whose registry repository changed. */
   private registryChanged(): void {
     this.scheduler.refresh()
     for (const cell of this.cells.values()) {
       const status = this.registryStore?.get(cell.project.id)?.status
       if (status === 'active') cell.executor.resumeWaiters()
       else cell.executor.cancelWaiters()
+    }
+    try { this.reconcileRegistryBindings() } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not reconcile entry bindings: %s', String(error))
+    }
+    const registry = this.registryStore
+    if (registry) {
+      for (const cell of [...this.cells.values()]) {
+        const record = registry.get(cell.project.id)
+        if (record && record.status !== 'archived' && record.repository !== cell.project.repository) {
+          void this.reloadCell(cell.project.id).catch(error => {
+            this.ctx.logger.warn('dsh-superagent could not reload project %s after a repository change: %s', cell.project.id, String(error))
+          })
+        }
+      }
+    }
+    this.notifyProjectsChanged()
+  }
+
+  /** Keeps repository bindings in sync with the authoritative registry and releases archived/missing projects. */
+  private reconcileRegistryBindings(): void {
+    const registry = this.registryStore, store = this.bindingsStore
+    if (!registry || !store) return
+    const projects = new Map(registry.list().map(project => [project.id, project]))
+    const stale = new Set(store.list().filter(binding => {
+      const project = projects.get(binding.projectId)
+      return !project || project.status === 'archived'
+    }).map(binding => binding.projectId))
+    for (const projectId of stale) {
+      store.releaseProject(projectId)
+      this.projectFeishuBots.delete(projectId)
+    }
+    for (const project of registry.list()) {
+      if (project.status === 'archived') continue
+      const existing = store.list().filter(binding => binding.projectId === project.id)
+      const current = existing.find(binding => binding.kind === 'github-repo')?.key
+      const desired = project.repository?.trim().toLowerCase()
+      if (current === desired) continue
+      const preserved: EntryBindingInput[] = existing.filter(binding => binding.kind !== 'github-repo')
+        .map(binding => ({ kind: binding.kind, key: binding.key }))
+      const next: EntryBindingInput[] = desired ? [...preserved, { kind: 'github-repo', key: desired }] : preserved
+      try { store.claim(project.id, next) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not sync repository binding for project %s: %s', project.id, String(error))
+      }
     }
   }
 
@@ -268,6 +329,13 @@ export class HostRuntime extends Service implements SourceHost {
         setup: { probe, install: () => this.ensureHostEnvironment() },
         ensureProjectEnvironment: target => this.ensureProjectEnvironment(target),
         projectStatus: () => this.registryStore?.get(project.id)?.status ?? 'archived',
+        repository: () => this.registryStore?.get(project.id)?.repository ?? project.repository,
+        validateSourceSave: async (projectId, block, current, candidate, bot) => {
+          this.validateSourceSave(projectId, block, current, candidate, bot)
+        },
+        projectSettingsChanged: (projectId, block, before, after) => {
+          this.projectSettingsChanged(projectId, block, before, after)
+        },
       },
     }
     const machine: Machine = { ...this.machine, stateDir: registry.stateDirOf(project.id) }
@@ -285,10 +353,12 @@ export class HostRuntime extends Service implements SourceHost {
       if (this.closing) throw new Error('HostRuntime is stopping')
       this.cells.set(project.id, cell)
       this.scheduler.refresh()
+      this.notifyProjectsChanged()
       return cell
     } catch (error) {
       if (cell) {
         if (this.cells.get(project.id) === cell) this.cells.delete(project.id)
+        this.cellContexts.delete(project.id)
         await cell.stop().catch(() => { /* Best effort cleanup of a partial cell. */ })
         this.disposeCellKinds(project.id)
       }
@@ -336,6 +406,7 @@ export class HostRuntime extends Service implements SourceHost {
       if (!cell) return
       if (!force && cell.hasActiveWork()) throw new Error(`Cannot unload project ${projectId}: active work remains`)
       this.cells.delete(projectId)
+      this.cellContexts.delete(projectId)
       cell.executor.cancelWaiters()
       const unload = (async () => {
         try {
@@ -380,13 +451,40 @@ export class HostRuntime extends Service implements SourceHost {
     if (!this.initialized) await this.ready
     const registry = this.registryStore
     if (!registry) throw new Error('HostRuntime is not ready')
+    if (action === 'restore') {
+      const existing = registry.get(projectId)
+      if (existing && existing.status === 'archived') {
+        const settings = this.readProjectSettings(projectId)
+        const bot = await this.resolveFeishuForSettings(settings)
+        const bindings = this.bindingsForSourceState(projectId, settings, bot)
+        try { this.entryBindings.validate(projectId, bindings) } catch (error) {
+          throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        const record = registry.action(projectId, action)
+        try {
+          this.entryBindings.claim(projectId, bindings)
+        } catch (error) {
+          try {
+            if (this.registryStore?.get(projectId)?.status === 'paused') this.registryStore.action(projectId, 'archive')
+          } catch { /* Best effort rollback to archived. */ }
+          throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        this.projectFeishuBots.set(projectId, bot)
+        this.notifyProjectsChanged()
+        return record
+      }
+    }
     const record = registry.action(projectId, action)
     if (action === 'archive') {
+      try { this.entryBindings.releaseProject(projectId); this.projectFeishuBots.delete(projectId) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not release entry bindings for project %s: %s', projectId, String(error))
+      }
       try {
         await this.forceUnloadCell(projectId)
       } finally {
         if (this.environments) await this.environments.remove(projectId)
         this.scheduler.refresh()
+        this.notifyProjectsChanged()
       }
       return record
     }
@@ -403,6 +501,74 @@ export class HostRuntime extends Service implements SourceHost {
     return record
   }
 
+  private readProjectSettings(projectId: string): Settings {
+    const cell = this.cells.get(projectId)
+    if (cell) return cell.store.settings()
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    const database = join(registry.stateDirOf(projectId), 'orchestrator.sqlite')
+    if (!existsSync(database)) return SettingsSchema.parse({})
+    const store = new Store(database)
+    try { return store.settings() } finally { store.close() }
+  }
+
+  private async resolveFeishuForSettings(settings: Settings): Promise<FeishuBot | undefined> {
+    const entry = settings.sources.feishu
+    if (!entry || entry.enabled === false) return undefined
+    const cli = typeof entry.config.cli === 'string' ? entry.config.cli.trim() : ''
+    if (!cli || !this.probe || !this.registryStore) return undefined
+    const hostStateDir = this.registryStore.stateDir
+    const path = withoutDirectory(process.env.PATH ?? '', workerBin(hostStateDir))
+    try {
+      return await resolveFeishuCapability({ cli, probe: this.probe, path, exclude: workerBin(hostStateDir) })
+    } catch { return undefined }
+  }
+
+  /** Full binding set for one project from its registry repository, settings Feishu config, resolved bot, and preserved DSH session bindings. */
+  private bindingsForSourceState(projectId: string, settings: Settings, bot: FeishuBot | undefined): EntryBindingInput[] {
+    const existing = this.bindingsStore?.list().filter(binding => binding.projectId === projectId) ?? []
+    const bindings: EntryBindingInput[] = existing.filter(binding => binding.kind === 'dsh-session')
+      .map(binding => ({ kind: binding.kind, key: binding.key }))
+    const record = this.registryStore?.get(projectId)
+    if (record?.repository) bindings.push({ kind: 'github-repo', key: record.repository.trim().toLowerCase() })
+    if (bot) {
+      const entry = settings.sources.feishu
+      if (entry && entry.enabled !== false) {
+        const parsed = feishuKind.schema.safeParse(entry.config)
+        if (parsed.success) {
+          const botKey = feishuBotKey(bot)
+          for (const chat of parsed.data.chats) bindings.push({ kind: 'feishu-chat', key: `${botKey}:${chat.chatId}` })
+          if (parsed.data.otherChats === 'mentions') bindings.push({ kind: 'feishu-wildcard', key: botKey })
+          if (parsed.data.directMessages) bindings.push({ kind: 'feishu-dm', key: botKey })
+        }
+      }
+    }
+    return bindings
+  }
+
+  private validateSourceSave(projectId: string, block: string, _current: Settings, candidate: Settings, bot: FeishuBot | undefined): void {
+    const record = this.registryStore?.get(projectId)
+    if (!record || record.status === 'archived') return
+    if (block === 'source:feishu') {
+      this.projectFeishuBots.set(projectId, bot)
+      const bindings = this.bindingsForSourceState(projectId, candidate, bot)
+      this.entryBindings.validate(projectId, bindings)
+    }
+  }
+
+  private projectSettingsChanged(projectId: string, block: string, _before: Settings, after: Settings): void {
+    const record = this.registryStore?.get(projectId)
+    if (!record || record.status === 'archived') return
+    if (block === 'source:feishu') {
+      const bot = this.projectFeishuBots.get(projectId)
+      const bindings = this.bindingsForSourceState(projectId, after, bot)
+      try { this.entryBindings.claim(projectId, bindings) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not update entry bindings for project %s: %s', projectId, String(error))
+      }
+    }
+    if (block === 'source:feishu' || block === 'source:github') this.notifyProjectsChanged()
+  }
+
   /** Temporary legacy SourceHost facade: delegates to the loaded default/legacy cell or fails clearly. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext {
     const cell = this.cells.get('default')
@@ -410,6 +576,57 @@ export class HostRuntime extends Service implements SourceHost {
       throw new Error(`No default project cell is loaded; SourceHost.context(${kind.kind}) is unavailable until shared source ingress is configured`)
     }
     return cell.context(kind)
+  }
+
+  /** Non-archived and archived project summaries visible to shared source ingress plugins. */
+  projects(): { id: string; status: string }[] {
+    return this.registryStore?.list().map(project => ({ id: project.id, status: project.status })) ?? []
+  }
+
+  /** Returns one active or paused project cell's stable SourceContext, loading the cell when needed. */
+  async contextFor(projectId: string, kind: { kind: string; health: readonly string[] }): Promise<SourceContext> {
+    if (!this.initialized) await this.ready
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    const project = registry.get(projectId)
+    if (!project) throw new Error(`Unknown project: ${projectId}`)
+    if (project.status === 'archived') throw new Error(`Project is archived: ${projectId}`)
+    const cell = await this.ensureCell(projectId)
+    let cached = this.cellContexts.get(projectId)
+    if (!cached || cached.cell !== cell) {
+      cached = { cell, kinds: new Map() }
+      this.cellContexts.set(projectId, cached)
+    }
+    let context = cached.kinds.get(kind.kind)
+    if (!context) {
+      context = cell.context(kind)
+      cached.kinds.set(kind.kind, context)
+    }
+    return context
+  }
+
+  /** Subscribes to registry, settings and binding changes; returns an unsubscriber. */
+  onProjectsChanged(listener: () => void): () => void {
+    this.projectChangedListeners.add(listener)
+    return () => { this.projectChangedListeners.delete(listener) }
+  }
+
+  /** Registers a Source kind on the host registry and attaches it to loaded and future project cells. */
+  registerKind<C extends Record<string, unknown>>(kind: SourceKind<C>): () => void {
+    return this.sources.register(kind)
+  }
+
+  /** Stored default direct-message project for a resolved Feishu bot key, when configured. */
+  feishuDefault(botKey: string): string | undefined {
+    return this.bindingsStore?.feishuDefault(botKey)
+  }
+
+  private notifyProjectsChanged(): void {
+    for (const listener of [...this.projectChangedListeners]) {
+      try { listener() } catch (error) {
+        this.ctx.logger.warn('dsh-superagent project change listener failed: %s', String(error))
+      }
+    }
   }
 
   private attachKind(cell: Runtime, kind: SourceKind): void {
@@ -422,6 +639,7 @@ export class HostRuntime extends Service implements SourceHost {
         this.cellKindDisposers.set(cell.project.id, disposers)
       }
       disposers.set(kind.kind, dispose)
+      this.cellContexts.delete(cell.project.id)
     } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not register source kind %s in project %s: %s', kind.kind, cell.project.id, String(error))
     }
@@ -432,10 +650,12 @@ export class HostRuntime extends Service implements SourceHost {
     const dispose = disposers?.get(kindId)
     if (!dispose) return
     disposers?.delete(kindId)
+    this.cellContexts.delete(projectId)
     try { dispose() } catch { /* Best effort when a cell's source kind is already gone. */ }
   }
 
   private disposeCellKinds(projectId: string): void {
+    this.cellContexts.delete(projectId)
     const disposers = this.cellKindDisposers.get(projectId)
     if (!disposers) return
     this.cellKindDisposers.delete(projectId)

@@ -3,6 +3,7 @@ import type { ChannelRef, ReceiveResult, OutboundMessage, Thread, ThreadFact, Th
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
 import type { SourceRegistry } from './registry.ts'
+import type { SourceKind } from './kind.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { Family, Key } from '../kv.ts'
 import { fill } from '../infra/text.ts'
@@ -24,6 +25,16 @@ export interface SourceHost {
   readonly sources: SourceRegistry
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
+  /** Multi-project hosts list non-archived projects so plugins can run per-project ingress loops. */
+  projects?(): { id: string; status: string }[]
+  /** Returns the context for one project's cell, loading that cell on an active/paused multi-project host. */
+  contextFor?(projectId: string, kind: { kind: string; health: readonly string[] }): SourceContext | Promise<SourceContext>
+  /** Subscribes to project, settings, and binding changes; returns an unsubscriber. */
+  onProjectsChanged?(listener: () => void): () => void
+  /** Registers a Source kind on a multi-project host and propagates it to loaded and future cells. */
+  registerKind?<C extends Record<string, unknown>>(kind: SourceKind<C>): () => void
+  /** Default project receiving direct messages for a resolved Feishu bot key, when one is configured. */
+  feishuDefault?(botKey: string): string | undefined
 }
 /** Display label, URL, and facts (`null` removes a fact) that a Source publishes on a Thread. */
 export interface ThreadDescription { label?: string; url?: string; facts?: Record<string, ThreadFact | null> }

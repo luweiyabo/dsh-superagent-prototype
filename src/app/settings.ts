@@ -80,6 +80,10 @@ export interface SettingsHost {
   readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
   /** Optional cell-mode reload callback; when present, setup-read changes reload the cell instead of restarting the plugin. */
   readonly reloadCell?: () => void
+  /** Optional validation callback run before a settings save persists, such as host-level entry binding conflict checks. */
+  readonly validateSettings?: (block: SettingsBlock, current: SettingsValue, candidate: SettingsValue) => void | Promise<void>
+  /** Optional notification after a settings block was persisted, used to refresh host bindings and source ingress. */
+  readonly settingsSaved?: (block: SettingsBlock, before: SettingsValue, after: SettingsValue) => void
   /** Optional security audit sink; omitted by hosts without an audit log. */
   readonly audit?: (event: Omit<AuditEvent, 'id' | 'at'>) => void
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
@@ -181,6 +185,7 @@ export class Settings {
       catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
     rules.guard?.(current, candidate, origin)
+    await this.host.validateSettings?.(block, current, candidate)
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
     if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
     // Re-read current settings after async checks in case unrelated blocks were saved concurrently.
@@ -196,8 +201,9 @@ export class Settings {
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
     const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope)
     const notified = [...effects.keys()]
+    const savedSettings = SettingsSchema.parse(settings)
     store.atomic(() => {
-      store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
+      store.saveSettings(savedSettings, { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
       if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
       if (before !== after) engine.policyChanged(before, after, effects)
       if (block === 'operator') {
@@ -207,6 +213,7 @@ export class Settings {
         } catch { /* Audit logging is best effort and must not fail the saved setting. */ }
       }
     })
+    this.host.settingsSaved?.(block, old, savedSettings)
     // Rewrite worker command shims immediately when `blockedCommands` changes.
     const blocked = settings.executor.blockedCommands
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')

@@ -81,6 +81,11 @@ export class ProjectSetup {
     this.reloadCell?.()
   }
 
+  /** Resolve the optional Feishu bot capability for settings that may not have run through setup yet. */
+  async resolveFeishuBot(settings: Settings): Promise<FeishuBot | undefined> {
+    return (await this.resolveFeishu(settings)).capability
+  }
+
   /** PATH searched for the project's own CLIs, with the host worker shim directory removed. */
   private probePath(): string {
     return withoutDirectory(process.env.PATH ?? '', workerBin(this.hostStateDir))

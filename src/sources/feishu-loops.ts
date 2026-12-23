@@ -10,10 +10,11 @@ import { validItems, type Tally } from '../infra/commands.ts'
 import { readFeishu, type FeishuRef } from './feishu-read.ts'
 import { feishuRef, feishuTime, feishuTrigger, HistoricalMessageSchema, historyEvent, HistoryPageSchema, SOURCE, topicEvent }
   from './feishu-trigger.ts'
-import { health, type SourceContext } from './host.ts'
+import { health, type Health, type SourceContext, type SourceHost } from './host.ts'
 import { KV } from '../kv.ts'
 import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach } from './poll.ts'
 import type { FeishuConfig } from './feishu.ts'
+import { FeishuRouter, feishuBotKey, type FeishuBindingProject } from './feishu-router.ts'
 
 export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
   Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
@@ -67,42 +68,291 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
 /** Wait before restarting the event consumer: 1s after a run that stayed up for a minute, otherwise exponential backoff up to 60s. */
 export const consumerRetry = (previous: number | undefined, ranMs: number): number =>
   previous === undefined || ranMs >= 60_000 ? 1000 : Math.min(previous * 2, 60_000)
-async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
-  const child = spawn(bot(ctx).cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
+async function consumeEvents(options: { cli: string; signal: AbortSignal; report: (value: Health) => void;
+  onEvent: (input: unknown) => Promise<void> | void }): Promise<void> {
+  const child = spawn(options.cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
     { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
       LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
   const stdout = createInterface({ input: child.stdout }); const stderr = createInterface({ input: child.stderr })
   let chain = Promise.resolve(); let diagnostic = ''; let ready = false; let failed = false
   const stop = (): void => { child.stdin.end(); child.kill('SIGTERM') }
-  signal.addEventListener('abort', stop, { once: true })
+  options.signal.addEventListener('abort', stop, { once: true })
   const timeout = setTimeout(() => { diagnostic = 'Feishu event consumer did not become ready within 45 seconds'; stop() }, 45_000)
   stderr.on('line', (line: string) => {
     diagnostic = line.slice(0, 4000)
     if (line.startsWith('[event] ready')) {
       ready = true; clearTimeout(timeout)
       // stdout and stderr arrive on independent pipes: an event line may already have failed before ready is read.
-      if (!failed) ctx.report('feishu', { state: 'ready', detail: 'Listening for bot events', at: new Date().toISOString() })
-    } else if (/WARN|drop|error/.test(line)) { failed = true; ctx.report('feishu', { state: 'error', detail: diagnostic }) }
+      if (!failed) options.report({ state: 'ready', detail: 'Listening for bot events', at: new Date().toISOString() })
+    } else if (/WARN|drop|error/.test(line)) { failed = true; options.report({ state: 'error', detail: diagnostic }) }
   })
   stdout.on('line', (line: string) => {
     chain = chain.then(async () => {
       if (line.length > 1_048_576) throw new Error('Feishu event exceeds 1 MiB')
-      const trigger = feishuTrigger(JSON.parse(line), bot(ctx).botId, bot(ctx).appId)
-      // Events already read when the Source is disabled are dropped; the consumer stops shortly after.
-      if (!trigger || !enabled(ctx)) return
-      const chats = ctx.state.get(KV.feishu.chats) ?? {}
-      chats[String(trigger.meta.chatId)] = trigger.meta.direct === true
-      ctx.state.set(KV.feishu.chats, chats)
-      await receive(ctx, trigger)
-    }).catch(error => { failed = true; ctx.report('feishu', { state: 'error', detail: String(error) }) })
+      await options.onEvent(JSON.parse(line))
+    }).catch(error => { failed = true; options.report({ state: 'error', detail: String(error) }) })
   })
   try {
     await new Promise<void>((resolve, reject) => {
       child.once('error', reject)
       const exited = (code: number | null) => new Error(`Feishu event consumer exited (${code}, ready=${ready}): ${diagnostic}`)
-      child.once('close', (code) => signal.aborted ? resolve() : reject(exited(code)))
+      child.once('close', (code) => options.signal.aborted ? resolve() : reject(exited(code)))
     })
-  } finally { clearTimeout(timeout); signal.removeEventListener('abort', stop); stdout.close(); stderr.close(); await chain }
+  } finally { clearTimeout(timeout); options.signal.removeEventListener('abort', stop); stdout.close(); stderr.close(); await chain }
+}
+async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+  return consumeEvents({ cli: bot(ctx).cli, signal, report: value => ctx.report('feishu', value), onEvent: async input => {
+    const trigger = feishuTrigger(input, bot(ctx).botId, bot(ctx).appId)
+    // Events already read when the Source is disabled are dropped; the consumer stops shortly after.
+    if (!trigger || !enabled(ctx)) return
+    const chats = ctx.state.get(KV.feishu.chats) ?? {}
+    chats[String(trigger.meta.chatId)] = trigger.meta.direct === true
+    ctx.state.set(KV.feishu.chats, chats)
+    await receive(ctx, trigger)
+  } })
+}
+
+const FEISHU_KIND = { kind: SOURCE, health: ['feishu', 'history'] } as const
+
+interface FeishuProjectLoop { ctx: SourceContext; controller: AbortController; task: Promise<unknown> }
+interface FeishuConsumerLoop {
+  cli: string; botId: string; appId: string; controller: AbortController; task: Promise<unknown>; projectIds: string[]
+}
+interface FeishuProjectEntry { status: 'active' | 'paused'; ctx: SourceContext; config?: FeishuConfig; bot?: FeishuBot }
+
+async function runFeishuProject(ctx: SourceContext, signal: AbortSignal): Promise<unknown> {
+  return Promise.allSettled([projectStatusLoop(ctx, signal), backfillLoop(ctx, signal), chatNamesLoop(ctx, signal)])
+}
+/** Keeps project-local Feishu health current without spawning a consumer; the shared consumer reports readiness for resolved bots. */
+async function projectStatusLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+  await ctx.ready
+  while (!signal.aborted) {
+    try {
+      if (!enabled(ctx)) ctx.report('feishu', health('paused', 'sourceOff'))
+      else available(ctx)
+    } catch (error) {
+      if (!signal.aborted) ctx.report('feishu', { state: 'error', detail: String(error) })
+    }
+    await delay(5000, undefined, { signal }).catch(() => {})
+  }
+}
+
+async function runSharedConsumer(options: { cli: string; bot: FeishuBot; signal: AbortSignal;
+  dispatch: (input: unknown) => Promise<void>; report: (value: Health) => void }): Promise<void> {
+  let retry: number | undefined
+  while (!options.signal.aborted) {
+    const began = Date.now()
+    try {
+      await consumeEvents({ cli: options.cli, signal: options.signal, report: options.report, onEvent: async input => {
+        if (options.signal.aborted) return
+        await options.dispatch(input)
+      } })
+    } catch (error) {
+      if (!options.signal.aborted) options.report({ state: 'error', detail: String(error) })
+    }
+    if (options.signal.aborted) break
+    retry = consumerRetry(retry, Date.now() - began)
+    await delay(retry, undefined, { signal: options.signal }).catch(() => {})
+  }
+}
+
+/**
+ * Host-wide Feishu ingress: loads each non-archived project's cell context, runs per-project history/name polling
+ * loops, and keeps one shared `lark-cli event consume` per resolved bot key, routing each live event through
+ * `FeishuRouter` to the owning project. Archived projects stop their loops and consumer references immediately;
+ * paused projects keep polling and routing so their pause gate records triggers without evaluating them.
+ */
+export class FeishuIngress {
+  private readonly router = new FeishuRouter()
+  private readonly projectLoops = new Map<string, FeishuProjectLoop>()
+  private readonly consumers = new Map<string, FeishuConsumerLoop>()
+  private readonly contexts = new Map<string, FeishuProjectEntry>()
+  private readonly botProjects = new Map<string, string[]>()
+  private readonly tasks = new Set<Promise<unknown>>()
+  private timer?: ReturnType<typeof setTimeout>
+  private refreshing?: Promise<void>
+  private dirty = false
+  private stopped = false
+
+  constructor(private readonly host: SourceHost) {}
+
+  /** Starts listening for host changes and returns a promise that resolves after shutdown has stopped all loops and consumers. */
+  start(signal: AbortSignal): Promise<void> {
+    return new Promise<void>(resolve => {
+      let finished = false
+      const dispose = this.host.onProjectsChanged?.(() => { this.schedule() }) ?? (() => {})
+      const finish = (): void => {
+        if (finished) return
+        finished = true
+        this.stopped = true
+        if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+        dispose()
+        for (const loop of this.projectLoops.values()) loop.controller.abort()
+        this.projectLoops.clear()
+        for (const consumer of this.consumers.values()) consumer.controller.abort()
+        this.consumers.clear()
+        const pending = [...this.tasks, ...(this.refreshing ? [this.refreshing] : [])]
+        void Promise.allSettled(pending).then(() => resolve())
+      }
+      if (signal.aborted) { finish(); return }
+      signal.addEventListener('abort', finish, { once: true })
+      this.schedule(0)
+    })
+  }
+
+  private schedule(delayMs = 0): void {
+    if (this.stopped) return
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = setTimeout(() => { this.timer = undefined; void this.refresh() }, delayMs)
+  }
+
+  private track(task: Promise<unknown>): void {
+    this.tasks.add(task)
+    void task.finally(() => { this.tasks.delete(task) })
+  }
+
+  private refresh(): Promise<void> {
+    if (this.stopped) return Promise.resolve()
+    if (this.refreshing) { this.dirty = true; return this.refreshing }
+    const run = this.recompute().catch(() => { /* Health entries report failures; ingress stays alive for later changes. */ }).finally(() => {
+      this.refreshing = undefined
+      if (this.dirty && !this.stopped) { this.dirty = false; void this.refresh() }
+    })
+    this.refreshing = run
+    return run
+  }
+
+  private async recompute(): Promise<void> {
+    const projects = (this.host.projects?.() ?? []).filter(project => project.status === 'active' || project.status === 'paused')
+    const entries = new Map<string, FeishuProjectEntry>()
+    for (const project of projects) {
+      if (this.stopped) return
+      let ctx: SourceContext
+      try { ctx = await this.host.contextFor!(project.id, FEISHU_KIND) } catch { continue }
+      try { await ctx.ready } catch { continue }
+      if (this.stopped) return
+      let config: FeishuConfig | undefined
+      try { config = enabled(ctx) } catch { config = undefined }
+      let bot: FeishuBot | undefined
+      try { if (config && ctx.configured()) bot = ctx.deployment.feishu } catch { bot = undefined }
+      entries.set(project.id, { status: project.status as 'active' | 'paused', ctx,
+        ...(config ? { config } : {}), ...(bot ? { bot } : {}) })
+    }
+    if (this.stopped) return
+    this.contexts.clear()
+    for (const [id, entry] of entries) this.contexts.set(id, entry)
+
+    for (const [projectId, loop] of [...this.projectLoops]) {
+      const entry = entries.get(projectId)
+      if (!entry?.config || entry.ctx !== loop.ctx || loop.controller.signal.aborted) {
+        loop.controller.abort()
+        this.projectLoops.delete(projectId)
+        if (entry && !entry.config) {
+          try { entry.ctx.report('feishu', health('paused', 'sourceOff')) } catch { /* Best effort health update. */ }
+        }
+      }
+    }
+    for (const [projectId, entry] of entries) {
+      if (!entry.config || this.projectLoops.has(projectId)) continue
+      const controller = new AbortController()
+      const task = runFeishuProject(entry.ctx, controller.signal).catch(() => {})
+      this.track(task)
+      this.projectLoops.set(projectId, { ctx: entry.ctx, controller, task })
+    }
+
+    const bindingProjects: FeishuBindingProject[] = []
+    const botByKey = new Map<string, FeishuBot>()
+    for (const [projectId, entry] of entries) {
+      if (!entry.config || !entry.bot) continue
+      const botKey = feishuBotKey(entry.bot)
+      bindingProjects.push({ projectId, status: entry.status, botKey, cli: entry.bot.cli, config: entry.config })
+      if (!botByKey.has(botKey)) botByKey.set(botKey, entry.bot)
+    }
+    const defaults: Record<string, string> = {}
+    for (const botKey of botByKey.keys()) {
+      const fallback = this.host.feishuDefault?.(botKey)
+      if (fallback) defaults[botKey] = fallback
+    }
+    const result = this.router.configure(bindingProjects, defaults)
+    this.botProjects.clear()
+    for (const consumer of result.consumers) this.botProjects.set(consumer.botKey, consumer.projectIds)
+    if (result.conflicts.length) {
+      for (const entry of entries.values()) {
+        if (!entry.config) continue
+        try { entry.ctx.report('feishu', { state: 'error', detail: result.conflicts.join('; ') }) } catch { /* Best effort. */ }
+      }
+    }
+
+    const desired = new Map(result.consumers.map(consumer => [consumer.botKey, consumer]))
+    for (const [botKey, consumer] of [...this.consumers]) {
+      const wanted = desired.get(botKey)
+      const bot = botByKey.get(botKey)
+      if (!wanted || !bot || wanted.cli !== consumer.cli || bot.botId !== consumer.botId || bot.appId !== consumer.appId) {
+        consumer.controller.abort()
+        this.consumers.delete(botKey)
+        continue
+      }
+      consumer.projectIds = wanted.projectIds
+    }
+    for (const [botKey, spec] of desired) {
+      const bot = botByKey.get(botKey)
+      if (!bot || this.consumers.has(botKey)) continue
+      if (this.stopped) return
+      const controller = new AbortController()
+      const task = runSharedConsumer({ cli: spec.cli, bot, signal: controller.signal,
+        dispatch: input => this.dispatch(botKey, bot, input),
+        report: value => this.reportBot(botKey, value) }).catch(() => {})
+      this.track(task)
+      this.consumers.set(botKey, { cli: spec.cli, botId: bot.botId, appId: bot.appId, controller, task, projectIds: spec.projectIds })
+    }
+  }
+
+  private reportBot(botKey: string, value: Health): void {
+    for (const projectId of this.botProjects.get(botKey) ?? []) {
+      const entry = this.contexts.get(projectId)
+      if (!entry || !entry.config) continue
+      try { entry.ctx.report('feishu', value) } catch { /* Best effort health update. */ }
+    }
+  }
+
+  private drop(botKey: string, chatId: string, direct: boolean, reason = 'unbound, conflicting or archived'): void {
+    this.reportBot(botKey, { state: 'error', detail: `Dropped Feishu event for ${reason} chat ${botKey}:${chatId}${direct ? ' (direct)' : ''}` })
+  }
+
+  private async dispatch(botKey: string, bot: FeishuBot, input: unknown): Promise<void> {
+    const trigger = feishuTrigger(input, bot.botId, bot.appId)
+    if (!trigger) return
+    const chatId = String(trigger.meta.chatId ?? '')
+    const direct = trigger.meta.direct === true
+    const statuses = new Map((this.host.projects?.() ?? []).map(project => [project.id, project.status]))
+    const target = this.router.route(botKey, chatId, direct)
+    if (!target || (statuses.get(target) !== 'active' && statuses.get(target) !== 'paused')) {
+      this.drop(botKey, chatId, direct)
+      return
+    }
+    let ctx: SourceContext
+    try { ctx = await this.host.contextFor!(target, FEISHU_KIND) } catch {
+      this.drop(botKey, chatId, direct, 'unavailable project')
+      return
+    }
+    const config = enabled(ctx)
+    if (!config) return
+    let currentBot: FeishuBot | undefined
+    try { if (ctx.configured()) currentBot = ctx.deployment.feishu } catch { currentBot = undefined }
+    if (!currentBot || feishuBotKey(currentBot) !== botKey) {
+      this.drop(botKey, chatId, direct)
+      return
+    }
+    const listed = config.chats.some(chat => chat.chatId === chatId)
+    if (direct ? !config.directMessages : (!listed && config.otherChats !== 'mentions')) {
+      this.drop(botKey, chatId, direct)
+      return
+    }
+    const chats = ctx.state.get(KV.feishu.chats) ?? {}
+    chats[chatId] = direct
+    ctx.state.set(KV.feishu.chats, chats)
+    await receive(ctx, trigger)
+  }
 }
 
 /** Refreshes the map of joined chats (`chat_id -> name`); throws on failure so the previously stored list remains intact. */
