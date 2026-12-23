@@ -402,6 +402,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/workspaces.ts` | Superagent Workspace registry, lifecycle, isolated state directories, and export/import |
 | `src/app/projects.ts` | The host project registry: project records, canonical root and repository bindings, lifecycle actions, and project state directories |
 | `src/app/project-env.ts` | The per-project execution environment store, host command dispatcher shims, gitconfig includeIf fragments and credential routing, and canonical cwd resolution |
+| `src/app/project-migration.ts` | Legacy single-project and Workspace migration: host lock, checksummed backup with WAL-inclusive SQLite snapshots, staging and journal recovery, and per-project settings, operator, quota and environment migration |
 | `src/app/host-config.ts` | The host configuration store: global worker limit and budget settings in `host-config.json` |
 | `src/app/worker-scheduler.ts` | `WorkerScheduler`: the shared worker-slot pool with global and per-project limits, weighted round-robin waiters, abortable waits and `refresh` |
 | `src/app/intake.ts` | Operator-only Chat Intake sessions, proposals, deterministic confirmation, and idempotent Trigger submission |
@@ -467,6 +468,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/workspaces.spec.ts` | Workspace registry persistence, isolated directories, lifecycle, export/import, and idempotence |
 | `tests/projects.spec.ts` | Project registry persistence, canonical root matching, root and repository uniqueness, lifecycle, and removal |
 | `tests/project-env.spec.ts` | Per-project environment store, overlap rejection, canonical cwd resolution, host dispatcher identity checks and blocked commands, gitconfig includeIf credential routing, and permissions |
+| `tests/project-migration.spec.ts` | Legacy state migration: checksummed backup including WAL-only writes, journal crash recovery and partial rerun, default and non-default workspace settings/operator/quota/audit/work paths, environment entries, missing workspace warnings, idempotence and symlink/id escape rejection |
 | `tests/host-config.spec.ts` | Host configuration defaults, validation and persistence |
 | `tests/worker-scheduler.spec.ts` | Shared worker slots: global and per-project limits, weighted round-robin fairness, abort, idempotent release and refresh |
 | `tests/intake.spec.ts` | Chat Intake clarification/proposal/confirmation, idempotency, rejection, receipts and source kind |
