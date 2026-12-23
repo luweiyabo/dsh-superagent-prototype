@@ -39,10 +39,12 @@ function validateSoftLimit(value: unknown): boolean {
 export class HostConfigStore {
   private readonly stateDir: string
   private readonly configPath: string
+  private readonly onChange?: () => void
   private config: HostConfig
 
-  constructor(options: { stateDir: string; now?: () => string }) {
+  constructor(options: { stateDir: string; now?: () => string; onChange?: () => void }) {
     this.stateDir = resolve(options.stateDir)
+    this.onChange = options.onChange
     this.configPath = join(this.stateDir, 'host-config.json')
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
     try { chmodSync(this.stateDir, 0o700) } catch { /* Best effort on filesystems without POSIX modes. */ }
@@ -105,6 +107,7 @@ export class HostConfigStore {
       try { chmodSync(temporary, 0o600) } catch { /* Best effort. */ }
       renameSync(temporary, this.configPath)
       try { chmodSync(this.configPath, 0o600) } catch { /* Best effort. */ }
+      this.onChange?.()
     } catch (error) {
       try { if (existsSync(temporary)) unlinkSync(temporary) } catch { /* Best effort cleanup. */ }
       throw error

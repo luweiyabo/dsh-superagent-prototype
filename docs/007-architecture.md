@@ -24,15 +24,15 @@ flowchart TB
   effects --> store
 ```
 
-`Runtime` (`src/app/runtime.ts`) constructs the application, supplies dependencies, and owns startup and shutdown. `Engine` constructs its own internal parts. The Executor and Assessor call back into the Engine, so Runtime gives them getters rather than requiring construction in a circular order.
+`HostRuntime` (`src/app/host.ts`) is the shared host composition root: it migrates legacy state, owns the project registry and host configuration, installs the shared host environment once, schedules worker slots, and lazily creates one isolated `Runtime` cell per project. `Runtime` (`src/app/runtime.ts`) constructs one application instance — a legacy single-project runtime or a project cell — supplies dependencies, and owns its startup and shutdown. `Engine` constructs its own internal parts. The Executor and Assessor call back into the Engine, so Runtime gives them getters rather than requiring construction in a circular order.
 
 ### Runtime
 
-`Runtime` is the composition root; it contains no domain rules. Its constructor locks the state directory, opens the Store and builds each component. If construction fails, it closes the Store and releases the lock.
+`Runtime` is the composition root for one state directory; it contains no domain rules. Its constructor locks the state directory, opens the Store and builds each component. If construction fails, it closes the Store and releases the lock. Without options it serves the legacy `default` project with `WorkspaceManager`, legacy `Setup`, global environment handling and project HTTP routes. With `ProjectCellOptions` from `HostRuntime` it owns `<hostStateDir>/projects/<projectId>`, bypasses `WorkspaceManager` and global env mutation, resolves project capabilities through `ProjectSetup`, keeps `OpsService` backups inside the project state directory, and installs sessions, executor, effects and passes even when GitHub is absent.
 
-Startup registers management routes and runs Setup. After setup resolves, it installs Session and Executor hooks, ensures the main Session exists, starts Policy syncs, resumes interrupted Assignments, and starts passes and effects. `ready` marks completion of startup.
+Startup registers management routes when enabled and runs setup. In legacy mode setup failure pauses startup; in cell mode a blocking GitHub problem is recorded while local flows remain available. After setup resolves, it installs Session and Executor hooks, ensures the main Session exists, starts Policy syncs, resumes interrupted Assignments, and starts passes and effects. `ready` marks completion of startup.
 
-Shutdown cancels turns, waits for passes, effects and agents, restores the process environment, closes the Store and releases the lock. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
+Shutdown cancels turns, waits for passes, effects and agents, restores the process environment in legacy mode, closes the Store and releases the lock. Source plugins inject the host's `orchestrator` service through the narrow `SourceHost` interface; until shared ingress owns routing, `HostRuntime` delegates `sources` registrations and `context(kind)` to a loaded default/legacy cell.
 
 | Part | Module | Does |
 | --- | --- | --- |
@@ -313,7 +313,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/ids.ts` | `key`: ids derived from their inputs, equal for equal inputs |
 | `src/core/memory.ts` | `MemoryRepositories`: the Store's repositories in memory, in the Store's order and with its nested rollback, for domain tests |
 | `src/core/index.ts` | The core's exports |
-| `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
+| `src/app/runtime.ts` | The Runtime composition root for legacy single-project mode and one project cell, with its start and stop |
+| `src/app/host.ts` | `HostRuntime`: shared host lifecycle, migration-before-ready, project registry/host config, lazy cell load/unload and error isolation, project actions, scheduler wiring, host environment install/restore, and temporary SourceHost facade |
 | `src/app/setup.ts` | Legacy single-project Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/project-setup.ts` | Per-project `ProjectSetup` capability resolution (GitHub/Feishu optional, authoritative registry repository, no global env mutation), cell account checks with `reloadCell`, and `installHostEnvironment` for the host dispatcher/gitconfig applied once |
 | `src/app/passes.ts` | Passes, the pass scheduler |
@@ -472,6 +473,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/project-env.spec.ts` | Per-project environment store, overlap rejection, canonical cwd resolution, host dispatcher identity checks and blocked commands, gitconfig includeIf credential routing, and permissions |
 | `tests/project-migration.spec.ts` | Legacy state migration: checksummed backup including WAL-only writes, journal crash recovery and partial rerun, default and non-default workspace settings/operator/quota/audit/work paths, environment entries, missing workspace warnings, idempotence and symlink/id escape rejection |
 | `tests/host-config.spec.ts` | Host configuration defaults, validation and persistence |
+| `tests/multi-project-runtime.spec.ts` | `HostRuntime` project-cell isolation, non-code local flows and blocking setup problems, pause/resume/archive/restore actions, archived refusal, unload/reload and error isolation, single cell reload on account change, project-scoped ops backups, host environment install/restore, source facade registration/context, migration-before-ready success and rejection, and legacy Runtime compatibility |
 | `tests/worker-scheduler.spec.ts` | Shared worker slots: global and per-project limits, weighted round-robin fairness, abort, idempotent release and refresh |
 | `tests/intake.spec.ts` | Chat Intake clarification/proposal/confirmation, idempotency, rejection, receipts and source kind |
 | `tests/dsh-source.spec.ts` | DSH SourceKind, deterministic triggers, operator settings block with DSH allowlist sync and audit, and held replies |

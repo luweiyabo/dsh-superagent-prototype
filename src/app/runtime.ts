@@ -1,5 +1,5 @@
-/** Application composition root and lifecycle manager for dsh-superagent. */
-import { Service, type Context } from '@deepseek-ai/cordis'
+/** Application composition root and lifecycle manager for dsh-superagent, in legacy single-project or project-cell mode. */
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
@@ -11,15 +11,15 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, mkdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, ticketStage, type EngineForSettings, type OutboundMessage, type ReceiveResult, type Ticket, type Trigger }
+import { Engine, UserError, key, reasonText, ticketStage, type EngineForSettings, type OutboundMessage, type ReceiveResult, type Ticket, type Trigger }
   from '../core/index.ts'
-import { allowedSender, policyVersion, settingsPolicy } from '../policy.ts'
+import { allowedSender, policyVersion, settingsPolicy, type Settings as PolicySettings, type SettingsBlock } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
-import type { Deployment, Machine } from '../deployment.ts'
+import type { Deployment, Machine, Probe } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
@@ -40,6 +40,9 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
+import { ProjectSetup, type ProjectSetupResult } from './project-setup.ts'
+import type { ProjectRecord } from './projects.ts'
+import type { WorkerScheduler } from './worker-scheduler.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
@@ -67,16 +70,128 @@ import { createManualKind, manualTrigger, MANUAL_SOURCE } from '../sources/manua
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 const CONTEXT_BUDGET_TOKENS = 16000
+const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/
+
+/** Options that turn a `Runtime` into one project's isolated cell inside a shared host. */
+export interface ProjectCellOptions {
+  project: ProjectRecord
+  hostStateDir: string
+  /** Register the legacy project HTTP routes for this cell; shared hosts leave this off and serve host/project routes.
+   * HTTP registration is done only when this is true. */
+  registerHttp?: boolean
+  host: {
+    hostStateDir: string
+    scheduler: WorkerScheduler
+    setup: { probe: Probe; install?: () => Promise<void> }
+    ensureProjectEnvironment: (project: ProjectRecord) => Promise<void>
+    /** Current registry status of the project; omitted by direct callers, which fall back to `project.status`. */
+    projectStatus?: () => ProjectRecord['status']
+  }
+}
+
+/** Setup contract shared by legacy `Setup` and per-project capability setup. */
+interface RuntimeSetup {
+  readonly problem?: SetupProblem
+  readonly feishuProblem?: SetupProblem
+  readonly deployment: Deployment
+  readonly commandEnvironment: Record<string, string | undefined>
+  configured(): boolean
+  run(settings: PolicySettings): Promise<boolean>
+  check(): void
+  restart(): void
+  checkAccounts(block: SettingsBlock, settings: PolicySettings): Promise<void>
+  blockCommands(blocked: readonly string[]): Promise<void>
+  restore(): void
+}
+
+interface ProjectCellSetupOptions {
+  hostStateDir: string
+  project: ProjectRecord
+  probe: Probe
+  machine: Machine
+  reload: () => void
+}
 
 /**
- * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
- * Also owns the governance services: context budget/checkpoints/epochs, workspace registry, chat intake, security audit, metrics/watchdog, backup/cleanup operations, and Session views.
- * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
- * Locks the state directory before opening SQLite so concurrent processes cannot corrupt or double-migrate state.
+ * Adapts per-project `ProjectSetup` capability resolution to the runtime setup contract without touching global
+ * process state; account changes and setup checks schedule the cell reload callback instead of a plugin restart.
  */
-export class Runtime extends Service implements SourceHost {
+class ProjectCellSetup implements RuntimeSetup {
+  problem?: SetupProblem
+  feishuProblem?: SetupProblem
+  private readonly setup: ProjectSetup
+  private result?: ProjectSetupResult
+  constructor(private readonly options: ProjectCellSetupOptions) {
+    this.setup = new ProjectSetup({ hostStateDir: options.hostStateDir, project: options.project, probe: options.probe })
+  }
+  configured(): boolean { return this.result?.configured === true }
+  get deployment(): Deployment {
+    if (!this.result) throw new Error('dsh-superagent is waiting for setup: setup has not run')
+    const { github, feishu } = this.result.capabilities
+    return {
+      ...this.options.machine,
+      repository: github?.repository ?? this.options.project.repository ?? '',
+      github: { cli: github?.cli ?? '', login: github?.login ?? '', noreply: github?.noreply ?? '' },
+      ...(feishu ? { feishu } : {}),
+    }
+  }
+  get commandEnvironment(): Record<string, string | undefined> { return {} }
+  async run(settings: PolicySettings): Promise<boolean> {
+    const result = this.result = await this.setup.run(settings)
+    this.problem = result.problem
+    this.feishuProblem = result.feishuProblem
+    return result.configured
+  }
+  /** Refuses a setup check while healthy, as legacy Setup does; otherwise schedules a cell reload. */
+  check(): void {
+    if (this.configured() && !this.feishuProblem) throw new UserError('setupComplete')
+    this.options.reload()
+  }
+  restart(): void { this.options.reload() }
+  async checkAccounts(block: SettingsBlock, settings: PolicySettings): Promise<void> {
+    await this.setup.checkAccounts(block, settings)
+  }
+  async blockCommands(_blocked: readonly string[]): Promise<void> {
+    // Project command shims come from ProjectEnvironmentStore; a cell never rewrites host shims or the process environment.
+  }
+  restore(): void { /* Cells never apply or restore the host process environment. */ }
+}
+
+/** Read-only workspace view for a project cell; workspaces are managed by the shared host registry. */
+function cellWorkspaces(project: ProjectRecord, stateDir: string, hostStateDir: string): WorkspaceManager {
+  const record: WorkspaceRecord = {
+    id: project.id, name: project.name, status: project.status, stateDir,
+    createdAt: project.createdAt, updatedAt: project.updatedAt,
+    ...(project.archivedAt !== undefined ? { archivedAt: project.archivedAt } : {}),
+    ...(project.maxWorkers !== undefined ? { maxWorkers: project.maxWorkers } : {}),
+    ...(project.metadata !== undefined ? { metadata: structuredClone(project.metadata) } : {}),
+  }
+  const clone = () => structuredClone(record)
+  const unsupported = (): never => { throw new Error('Workspaces are managed by the host project registry') }
+  return {
+    stateDir: hostStateDir,
+    list: () => [clone()],
+    get: (id: string) => id === project.id ? clone() : undefined,
+    active: () => clone(),
+    pathOf: (id: string) => { if (id !== project.id) throw new Error(`Unknown workspace: ${id}`); return stateDir },
+    create: unsupported, update: unsupported, remove: unsupported, switch: unsupported,
+    pause: unsupported, resume: unsupported, archive: unsupported, restore: unsupported,
+    exportWorkspace: unsupported, importWorkspace: unsupported,
+  } as unknown as WorkspaceManager
+}
+
+/**
+ * Composition root of one dsh-superagent instance that connects `Store`, setup, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
+ * In legacy no-options mode it serves the synthetic `default` project with WorkspaceManager, legacy Setup, global environment handling, and HTTP routes, keeping single-project behavior intact.
+ * In project-cell mode (`options` supplied by `HostRuntime`) it owns only `<hostStateDir>/projects/<projectId>`, bypasses WorkspaceManager and global env mutation, uses `ProjectSetup` capabilities and project-scoped `OpsService`, and installs sessions/executor/effects/passes even without GitHub.
+ * Also owns governance services (context budget/checkpoints/epochs, chat intake, security audit, metrics/watchdog, backup/cleanup operations, Session views), exposes a `SourceHost` object directly, locks its state directory before opening SQLite, and coordinates startup and graceful shutdown.
+ */
+export class Runtime implements SourceHost {
+  /** Metadata of the project this runtime serves (legacy mode serves the synthetic `default` project). */
+  readonly project: ProjectRecord
+  readonly ctx: Context
   readonly store: Store
-  readonly setup: Setup
+  readonly setup: RuntimeSetup
   readonly prompts: Prompts
   readonly effects: Effects
   readonly sources: SourceRegistry
@@ -111,9 +226,14 @@ export class Runtime extends Service implements SourceHost {
   readonly githubDiagnostics: GithubDiagnosticsService
   /** Logical Router identity that stays stable across physical Session epochs. */
   readonly logicalMasterId: string
-  /** Effective runtime machine; its stateDir is the active workspace's isolated state directory. */
+  /** Effective runtime machine; its stateDir is the active workspace's or project's isolated state directory. */
   readonly machine: Machine
   private readonly restart: () => void
+  private readonly cellMode: boolean
+  private readonly options?: ProjectCellOptions
+  private readonly projectStatus?: () => ProjectRecord['status']
+  private reloadTimer?: ReturnType<typeof setTimeout>
+  private reloadPending = false
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   private readonly sourceLinks = new TextCache(200_000)
@@ -126,18 +246,37 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  constructor(ctx: Context, inputMachine: Machine, restart: () => void) {
-    super(ctx, 'orchestrator')
+  constructor(ctx: Context, inputMachine: Machine, restart: () => void, options?: ProjectCellOptions) {
     const runtime = this
+    this.ctx = ctx
     this.restart = restart
-    // Resolve the active Superagent Workspace; its isolated stateDir holds this runtime's database and execution files.
-    const hostStateDir = inputMachine.stateDir
-    const workspaces = this.workspaces = new WorkspaceManager({ stateDir: hostStateDir })
-    const activeWorkspace = workspaces.active()
-    const machine: Machine = activeWorkspace.stateDir === inputMachine.stateDir ? inputMachine : { ...inputMachine, stateDir: activeWorkspace.stateDir }
-    this.machine = machine
+    const cellOptions = options
+    this.cellMode = cellOptions !== undefined
+    this.options = cellOptions
+    this.project = cellOptions
+      ? structuredClone(cellOptions.project)
+      : { id: 'default', name: 'Default', status: 'active', createdAt: now(), updatedAt: now() }
+    let hostStateDir: string
+    let workspaces: WorkspaceManager
+    let machine: Machine
+    if (cellOptions) {
+      if (!PROJECT_ID_PATTERN.test(this.project.id)) throw new Error(`Invalid project id: ${this.project.id}`)
+      hostStateDir = resolve(cellOptions.hostStateDir)
+      machine = { ...inputMachine, stateDir: join(hostStateDir, 'projects', this.project.id) }
+      this.machine = machine
+      workspaces = this.workspaces = cellWorkspaces(this.project, machine.stateDir, hostStateDir)
+      this.projectStatus = cellOptions.host.projectStatus ?? (() => this.project.status)
+    } else {
+      // Resolve the active Superagent Workspace; its isolated stateDir holds this runtime's database and execution files.
+      hostStateDir = inputMachine.stateDir
+      workspaces = this.workspaces = new WorkspaceManager({ stateDir: hostStateDir })
+      const activeWorkspace = workspaces.active()
+      machine = activeWorkspace.stateDir === inputMachine.stateDir ? inputMachine : { ...inputMachine, stateDir: activeWorkspace.stateDir }
+      this.machine = machine
+    }
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
+    if (cellOptions) { try { chmodSync(machine.stateDir, 0o700) } catch { /* Best effort on filesystems without POSIX modes. */ } }
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }
@@ -145,7 +284,10 @@ export class Runtime extends Service implements SourceHost {
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
-      const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
+      const setup = this.setup = cellOptions
+        ? new ProjectCellSetup({ hostStateDir, project: this.project, probe: cellOptions.host.setup.probe, machine,
+          reload: () => { this.scheduleReload() } })
+        : new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
@@ -200,12 +342,17 @@ export class Runtime extends Service implements SourceHost {
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
-        sourceHost: this, setup, audit: event => { security.audit(event) }, requestPass: () => { this.passes.request() } })
+        sourceHost: this, setup, audit: event => { security.audit(event) }, requestPass: () => { this.passes.request() },
+        ...(cellOptions ? { reloadCell: () => { this.scheduleReload() } } : {}) })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger), maxWorkers: () => {
           const base = store.settings().executor.maxWorkers
           const quota = metrics.quotaConfig()
+          if (cellOptions) {
+            const projectLimit = cellOptions.project.maxWorkers ?? quota?.workspaceQuotas?.[cellOptions.project.id]?.maxWorkers
+            return Math.min(base, quota?.globalMaxWorkers ?? base, projectLimit ?? base)
+          }
           const workspace = workspaces.active().id
           const workspaceLimit = quota?.workspaceQuotas?.[workspace]?.maxWorkers ?? workspaces.get(workspace)?.maxWorkers
           return Math.min(base, quota?.globalMaxWorkers ?? base, workspaceLimit ?? base)
@@ -290,9 +437,12 @@ export class Runtime extends Service implements SourceHost {
         }
       }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
-        health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
-      this.ops = new OpsService({ stateDir: hostStateDir, databasePath: join(machine.stateDir, 'orchestrator.sqlite'),
-        store: { db: store.db }, kv: store })
+        health: this.runtimeHealth, lifetime: this.lifetime,
+        // A project cell keeps local flows alive even with a blocking GitHub capability problem; only registry status gates passes.
+        configured: () => cellOptions ? (this.projectStatus?.() ?? this.project.status) === 'active' : setup.configured(),
+        closing: () => this.closing() })
+      this.ops = new OpsService({ stateDir: cellOptions ? machine.stateDir : hostStateDir,
+        databasePath: join(machine.stateDir, 'orchestrator.sqlite'), store: { db: store.db }, kv: store })
       this.cleanup = new CleanupService({ store: store as never, stateDir: machine.stateDir,
         get executionRoot() { return runtime.executionRoot() } })
       this.sessionView = new SessionViewService({ store: { tickets: store.tickets, get: store.get.bind(store) } as never,
@@ -514,11 +664,27 @@ export class Runtime extends Service implements SourceHost {
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
-  private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
+  private paused(): boolean {
+    if (this.cellMode) return (this.projectStatus?.() ?? this.project.status) !== 'active' || this.store.settings().paused
+    return !this.setup.configured() || this.store.settings().paused
+  }
+  /** Coalesces cell-mode reload requests into one deferred callback so account saves never tear down a cell twice. */
+  private scheduleReload(): void {
+    if (this.reloadPending || this.closingFlag) return
+    this.reloadPending = true
+    this.reloadTimer = setTimeout(() => {
+      this.reloadTimer = undefined
+      this.reloadPending = false
+      if (!this.closingFlag) this.restart()
+    }, 0)
+  }
   private async initialize(): Promise<void> {
-    // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
-    this.disposers.push(registerHttp(this.ctx, this.httpHost()))
-    if (!await this.setup.run(this.store.settings())) {
+    const cellOptions = this.options
+    // Register management HTTP routes before setup completes so operators can fix setup problems in the UI; cells opt in explicitly.
+    if (!cellOptions || cellOptions.registerHttp === true) this.disposers.push(registerHttp(this.ctx, this.httpHost()))
+    if (cellOptions) await cellOptions.host.ensureProjectEnvironment(this.project)
+    const configured = await this.setup.run(this.store.settings())
+    if (!configured && !cellOptions) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
     }
@@ -534,7 +700,8 @@ export class Runtime extends Service implements SourceHost {
     this.executor.resume()
     this.passes.start()
     this.effects.start()
-    this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+    if (configured) this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
+    else this.runtimeHealth.set({ state: 'paused', detail: this.setup.problem?.detail ?? 'Waiting for the deployment check', at: now() })
   }
   private httpHost(): HttpHost {
     const runtime = this
@@ -559,7 +726,10 @@ export class Runtime extends Service implements SourceHost {
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
-    this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
+    this.closingFlag = true
+    if (this.reloadTimer) { clearTimeout(this.reloadTimer); this.reloadTimer = undefined }
+    this.reloadPending = false
+    const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]

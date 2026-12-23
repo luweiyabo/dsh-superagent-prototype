@@ -3,12 +3,13 @@
  * allowed member Alice (`ou_alice`), listened chat `oc_team`, and `auto` eval mode. Stop it with `stop()`.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { vi, type Mock } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
+import { HostRuntime } from '../../src/app/host.ts'
 import { Runtime } from '../../src/app/runtime.ts'
 import { Store } from '../../src/app/store.ts'
 import { SettingsSchema } from '../../src/policy.ts'
@@ -301,3 +302,214 @@ export async function startRuntime(seed?: (store: Store) => void) {
     subprocess, hooks, resolveDefault, stop, jobs, subagents, step, claim }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>
+
+/**
+ * Simulated DeepSeek Harness host with a fresh host state directory, no preset GitHub/Feishu Source configuration,
+ * DSH session/workspace/archive mocks, and a running `HostRuntime`. Helpers create project directories and load cells;
+ * `originalPath` is the host process PATH after the shared host environment was installed.
+ */
+export async function startHostRuntime(options: { seed?: (directory: string) => void } = {}) {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'orchestrator-host-runtime-')))
+  options.seed?.(directory)
+  const agents = new Map<string, FakeAgent>()
+  const tools = new Map<string, Map<string, RegisteredTool>>()
+  const deliveries = vi.fn<(request: Delivery) => void>()
+  const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
+  const sessionHeaders = new Map<string, { cwd?: string; agentPreset?: string; workspaceId?: string }>()
+  const workspaceSessions = new Map<string, string[]>()
+  const workspaces = new Map<string, {
+    id: string; path: string; title: string; createdAt: string; updatedAt: string; sessionIds: string[]
+    getSessionHeaders(): { cwd?: string; agentPreset?: string; workspaceId?: string }[]
+    setTitle(title: string): Promise<void>
+    attachSession(sessionId: string): Promise<void>
+    detachSession(sessionId: string): Promise<void>
+    insertSessionBefore(sessionId: string, beforeSessionId?: string): Promise<void>
+  }>()
+  const archivedSessions = new Set<string>()
+  const canonical = (path: string): string => {
+    try { return realpathSync(path) } catch { return resolve(path) }
+  }
+  const createWorkspace = (cwd: string) => {
+    const path = canonical(cwd)
+    const existing = workspaces.get(path)
+    if (existing) return existing
+    const sessionIds: string[] = []
+    workspaceSessions.set(path, sessionIds)
+    const at = new Date().toISOString()
+    const entity = {
+      id: path, path, title: basename(path) || path, createdAt: at, updatedAt: at, sessionIds,
+      getSessionHeaders: () => sessionIds.map(id => sessionHeaders.get(id)).filter((header): header is NonNullable<typeof header> => header !== undefined),
+      setTitle: async (title: string) => { entity.title = title },
+      attachSession: async (sessionId: string) => { if (!sessionIds.includes(sessionId)) sessionIds.unshift(sessionId) },
+      detachSession: async (sessionId: string) => { const index = sessionIds.indexOf(sessionId); if (index >= 0) sessionIds.splice(index, 1) },
+      insertSessionBefore: async () => {},
+    }
+    workspaces.set(path, entity)
+    return entity
+  }
+  const workspaceRegistry = {
+    create: vi.fn(async (cwd: string) => createWorkspace(cwd)),
+    resolveByPath: vi.fn(async (path: string) => workspaces.get(canonical(path))),
+    list: vi.fn(() => [...workspaces.values()]),
+    get: vi.fn((id: string) => workspaces.get(id)),
+    delete: vi.fn(async (id: string) => workspaces.delete(id)),
+    attachSession: vi.fn(async (workspaceId: string, sessionId: string) => {
+      const workspace = workspaces.get(workspaceId)
+      if (!workspace) throw new Error(`Unknown workspace: ${workspaceId}`)
+      await workspace.attachSession(sessionId)
+    }),
+    archiveSession: vi.fn(async (sessionId: string, options?: { stopActivity?: boolean }) => {
+      if (archivedSessions.has(sessionId)) return
+      const agent = agents.get(sessionId)
+      if (agent && agent.status !== 'idle' && !options?.stopActivity) {
+        throw Object.assign(new Error(`Session ${sessionId} is active`), { name: 'WorkspaceActiveSessionError' })
+      }
+      archivedSessions.add(sessionId)
+    }),
+    unarchiveSession: vi.fn(async (sessionId: string) => { archivedSessions.delete(sessionId) }),
+    get archivedSessionIds() { return [...archivedSessions] },
+  }
+  const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
+  const catalog: ModelCatalog = { default: { provider: 'host', model: 'default' }, routableProviders: [], groups: [], failures: [] }
+  const modelController = { catalog: vi.fn(async (): Promise<ModelCatalog> => catalog) }
+  const controller = {
+    create: vi.fn(async (request: { sessionId: string; cwd?: string; agentPreset?: string; workspaceId?: string }) => {
+      const { sessionId } = request
+      sessionHeaders.set(sessionId, {
+        ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
+        ...(request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {}),
+        ...(request.workspaceId !== undefined ? { workspaceId: request.workspaceId } : {}),
+      })
+      if (request.workspaceId && workspaces.has(request.workspaceId)) {
+        const workspace = workspaces.get(request.workspaceId)!
+        if (!workspace.sessionIds.includes(sessionId)) workspace.sessionIds.unshift(sessionId)
+      } else if (request.cwd) {
+        const workspace = workspaces.get(canonical(request.cwd))
+        if (workspace && !workspace.sessionIds.includes(sessionId)) workspace.sessionIds.unshift(sessionId)
+      }
+      if (agents.has(sessionId)) return { sessionId, agentPreset: request.agentPreset }
+      const agentCtx = new Context()
+      const sessionTools = new Map<string, RegisteredTool>()
+      tools.set(sessionId, sessionTools)
+      const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
+      agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
+      agentCtx.reflect.provide('skills', { register: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+      const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
+        remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
+          const at = list.findIndex(message => message.id === id)
+          if (at >= 0) list.splice(at, 1)
+          return at >= 0
+        }) }
+      const taken = new Set<string>()
+      let turn = 0
+      const session = {
+        id: sessionId,
+        header: {
+          ...(request.cwd !== undefined ? { cwd: request.cwd } : {}),
+          ...(request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {}),
+          ...(request.workspaceId !== undefined ? { workspaceId: request.workspaceId } : {}),
+        },
+        snapshotEvents: () => [], readEvents: async () => [], requestHeader: () => undefined, append: vi.fn(),
+      }
+      const take = (starts: boolean, cut = false) => {
+        const agent = agents.get(sessionId)!
+        const queued = starts ? inbox.nextTurn.filter(message => !taken.has(message.id)).slice(0, 1) : []
+        for (const message of [...inbox.nextStep.filter(item => !taken.has(item.id)), ...queued]) {
+          taken.add(message.id)
+          ctx.emit('agent/inbox/claimed', { agent, message, turn } as never)
+          if (!cut) ctx.emit('session/event', session as never, { type: 'user/message', data: message } as never)
+        }
+      }
+      steps.set(sessionId, () => { take(false) })
+      claims.set(sessionId, () => { take(false, true) })
+      const deliver = (mode: 'queue' | 'steer') => vi.fn((message: UserMessage) => {
+        inbox[mode === 'queue' ? 'nextTurn' : 'nextStep'].push(message)
+        deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
+        const agent = agents.get(sessionId)!
+        if (agent.status !== 'idle') return
+        agent.status = 'running'
+        ctx.emit('agent/status', { agent, status: 'running' } as never)
+        turn++
+        take(true)
+      })
+      let status = 'idle'
+      const idle: (() => void)[] = []
+      const cancel = vi.fn((_cause: unknown, options?: { keepInbox?: boolean }) => {
+        if (!options?.keepInbox) { inbox.nextTurn.length = 0; inbox.nextStep.length = 0 }
+        if (status === 'idle') return
+        queueMicrotask(() => {
+          const agent = agents.get(sessionId)!
+          if (agent.status === 'idle') return
+          agent.status = 'idle'
+          ctx.emit('agent/status', { agent, status: 'idle' } as never)
+        })
+      })
+      agents.set(sessionId, {
+        id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), inject: vi.fn(),
+        model: { current: () => undefined, select: vi.fn() }, session, cancel,
+        get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
+        whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolveIdle => { idle.push(resolveIdle) }),
+      } as never)
+      return { sessionId, agentPreset: request.agentPreset }
+    }),
+    selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(resolveDefault), rename: vi.fn(async () => {}),
+    prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
+    inspect: vi.fn(async () => ({ events: [] })),
+  }
+  const reader = { read: vi.fn(async () => ({ events: [] })), [Symbol.asyncDispose]: async () => {} }
+  const persistence = { flush: vi.fn(async () => {}), open: vi.fn(async () => reader) }
+  let http: HttpHandler | undefined
+  const webServer = {
+    host: '127.0.0.1', port: 3082,
+    register: vi.fn((route: { handler: HttpHandler }) => { http = route.handler; return () => { http = undefined } }),
+  }
+  const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
+    const readerOf = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
+    return { done: Promise.resolve({ exitCode: 0, signal: null }), collected: { stdout: readerOf(''), stderr: readerOf('') } }
+  }) }
+  const jobs = jobRegistry(id => agents.get(id))
+  const subagents = subagentRuntime(agents)
+  const minimalTools = { register: () => () => {}, get: () => undefined, restrict: () => () => {}, guard: () => () => {} }
+  const services = {
+    agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
+    modelController, sessionPersistence: persistence, workspaceRegistry, permissionPresets: { set: vi.fn() }, subprocess, webServer,
+    jobs: jobs.service, subagents: subagents.service, tools: minimalTools, systemPrompt: { section: () => () => {} }, skills: { register: () => () => {} },
+  }
+  const ctx = new Context()
+  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+  const restarts = vi.fn<() => void>()
+  const host = new HostRuntime(ctx, testMachine({ stateDir: directory }), restarts)
+  await host.ready
+  const registry = host.registry
+  // Capture the host PATH after host environment installation so cells can be checked against it.
+  const originalPath = process.env.PATH ?? ''
+  const dir = (name: string): string => { const path = join(directory, name); mkdirSync(path, { recursive: true }); return path }
+  const api = async (method: string, path: string, json?: unknown) => {
+    if (!http) throw new Error('HostRuntime registered no HTTP route handler')
+    let status = 0, text = ''
+    const chunks = json === undefined ? [] : [Buffer.from(JSON.stringify(json))]
+    const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
+    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    return { status, body: JSON.parse(text) as Record<string, unknown> }
+  }
+  const runTool = async (sessionId: string, name: string, args: unknown) => {
+    const tool = tools.get(sessionId)?.get(name)
+    if (!tool) throw new Error(`Tool ${name} is not registered for ${sessionId}`)
+    return await tool.execute(args, { signal: new AbortController().signal }) as Record<string, unknown>
+  }
+  const archiveSession = async (sessionId: string, options: { stopActivity?: boolean } = { stopActivity: true }) => {
+    await workspaceRegistry.archiveSession(sessionId, options)
+  }
+  const stop = async () => {
+    try { await host.stop() } finally {
+      vi.restoreAllMocks()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }
+  return {
+    directory, dir, host, registry, originalPath, api, stop, ctx, agents, tools, deliveries, runTool, controller, modelController,
+    persistence, subprocess, webServer, jobs, subagents, workspaceRegistry, workspaceSessions, sessionHeaders, archiveSession, restarts,
+  }
+}
+export type HostRuntimeHost = Awaited<ReturnType<typeof startHostRuntime>>
