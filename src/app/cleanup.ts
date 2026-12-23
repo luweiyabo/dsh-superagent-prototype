@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { liveTicket, type Ticket } from '../core/index.ts'
 import { GIT_LOCATION } from '../infra/environment.ts'
 import { record } from '../kv.ts'
+import { ticketOfSession } from './session-ids.ts'
 import type { Store } from './store.ts'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -965,7 +966,7 @@ export async function archiveWorkerDshSession(ctx: WorkerDshContext | undefined,
  * archiving their idle Sessions first. It never deletes directories or Session logs; dry-run reports matching ids only.
  */
 export async function cleanupWorkerDshWorkspaces(ctx: WorkerDshContext | undefined, executionRoot: string,
-  options: { dryRun?: boolean } = {}): Promise<string[]> {
+  options: { dryRun?: boolean; projectId?: string } = {}): Promise<string[]> {
   const registry = ctx?.workspaceRegistry
   if (!registry || typeof registry.list !== 'function') return []
   let workspaces: readonly WorkerDshWorkspace[]
@@ -980,7 +981,7 @@ export async function cleanupWorkerDshWorkspaces(ctx: WorkerDshContext | undefin
   const removed: string[] = []
   for (const workspace of matching) {
     for (const sessionId of workspace.sessionIds ?? []) {
-      if (String(sessionId).startsWith('worker-')) await archiveWorkerDshSession(ctx, String(sessionId))
+      if (ticketOfSession(String(sessionId), options.projectId ?? 'default') !== undefined) await archiveWorkerDshSession(ctx, String(sessionId))
     }
     try {
       const result = await registry.delete(workspace.id)
@@ -992,6 +993,6 @@ export async function cleanupWorkerDshWorkspaces(ctx: WorkerDshContext | undefin
 
 /** Startup/recovery guard that removes worker DSH Workspace registrations under `executionRoot`; dry-run reports only. */
 export async function bootstrapGuard(ctx: WorkerDshContext | undefined, executionRoot: string,
-  options: { dryRun?: boolean } = {}): Promise<string[]> {
+  options: { dryRun?: boolean; projectId?: string } = {}): Promise<string[]> {
   return cleanupWorkerDshWorkspaces(ctx, executionRoot, options)
 }

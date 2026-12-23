@@ -10,7 +10,8 @@ import { HostRuntime } from '../src/app/host.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
-import { ROUTER_PRESET } from '../src/app/sessions.ts'
+import { ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
+import { workerSessionId } from '../src/app/session-ids.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { testMachine } from './fixtures/deployment.ts'
 import { startHostRuntime, startRuntime, type HostRuntimeHost } from './fixtures/host.ts'
@@ -20,6 +21,25 @@ const NOW = '2026-01-01T00:00:00.000Z'
 function manual(id: string, text: string): Trigger {
   return { id, source: 'manual', threads: [{ source: 'manual', id }], actor: { source: 'manual', id: 'alice' },
     human: true, addressed: 'direct', at: NOW, text, meta: {} }
+}
+/** Allows the manual Source for Alice and returns the cell's settings helper. */
+function allowManual(cell: { store: Store }): void {
+  const settings = cell.store.settings()
+  cell.store.saveSettings({ ...settings, policy: { ...settings.policy,
+    sources: { ...settings.policy.sources, manual: { allowed: [{ id: 'alice', name: 'Alice' }], admission: {} } } } })
+}
+/** Accepts one manual trigger in `cell` through the main Session's routing tool and returns its ticket and namespaced worker Session id. */
+async function acceptManual(h: HostRuntimeHost, cell: { masterId: string; project: { id: string }; receive(trigger: Trigger): unknown; idle(): Promise<void>; store: Store },
+  id: string): Promise<{ ticketId: string; sessionId: string }> {
+  cell.receive(manual(id, `request ${id}`))
+  await cell.idle()
+  const routed = await h.runTool(cell.masterId, 'orchestrator_route', {
+    decisions: [{ kind: 'accept', trigger_id: id, title: `Fix ${id}`, worktree_name: `fix-${id}`, acknowledgement: '收到。' }],
+  }) as { results: { ticket?: { ticket_id: string } }[] }
+  await cell.idle()
+  const ticketId = routed.results[0]?.ticket?.ticket_id
+  expect(ticketId).toBeTruthy()
+  return { ticketId: ticketId!, sessionId: workerSessionId(ticketId!, cell.project.id) }
 }
 
 describe('HostRuntime project cells', () => {
@@ -285,6 +305,176 @@ describe('HostRuntime project cells', () => {
       await host.stop()
       rmSync(directory, { recursive: true, force: true })
     }
+  })
+
+  it('shares the global worker limit across projects and starts the waiting project promptly once the active worker ends', async () => {
+    h = await startHostRuntime()
+    h.host.hostConfig.update({ globalMaxWorkers: 1 })
+    const a = h.registry.create({ name: 'Alpha Workers', rootPath: h.dir('alpha-workers') })
+    const b = h.registry.create({ name: 'Beta Workers', rootPath: h.dir('beta-workers') })
+    const ca = await h.host.ensureCell(a.id), cb = await h.host.ensureCell(b.id)
+    allowManual(ca); allowManual(cb)
+    const wa = await acceptManual(h, ca, 'alpha-shared')
+    expect(h.agents.get(wa.sessionId)?.status).toBe('running')
+    expect(h.host.scheduler.active(a.id)).toBe(1)
+    // Background work keeps A's slot past launchQueued's finally.
+    const job = h.jobs.run(wa.sessionId)
+    const wb = await acceptManual(h, cb, 'beta-shared')
+    expect(cb.store.tickets.get(wb.ticketId)!.assignments[0]!.state).toBe('pending')
+    expect(h.host.scheduler.queued(b.id)).toBe(1)
+    expect(h.agents.has(wb.sessionId)).toBe(false)
+
+    const agentA = h.agents.get(wa.sessionId)!
+    agentA.status = 'idle'
+    h.ctx.emit('agent/status', { agent: agentA, status: 'idle' } as never)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(h.host.scheduler.active(a.id)).toBe(1)
+    expect(h.agents.has(wb.sessionId)).toBe(false)
+
+    h.jobs.end(job)
+    await vi.waitFor(() => expect(h!.agents.get(wa.sessionId)!.status).toBe('running'))
+    await new Promise(resolve => setTimeout(resolve, 5))
+    const again = h.agents.get(wa.sessionId)!
+    again.status = 'idle'
+    const started = Date.now()
+    h.ctx.emit('agent/status', { agent: again, status: 'idle' } as never)
+    await vi.waitFor(() => expect(h!.agents.get(wb.sessionId)?.status).toBe('running'), { timeout: 1500 })
+    expect(Date.now() - started).toBeLessThan(2500)
+    expect(h.host.scheduler.active(b.id)).toBe(1)
+    expect(cb.store.tickets.get(wb.ticketId)!.assignments[0]!.state).toBe('running')
+  })
+
+  it('wakes a waiting project when host config raises the global worker limit through scheduler refresh', async () => {
+    h = await startHostRuntime()
+    h.host.hostConfig.update({ globalMaxWorkers: 1 })
+    const a = h.registry.create({ name: 'Alpha Limit', rootPath: h.dir('alpha-limit') })
+    const b = h.registry.create({ name: 'Beta Limit', rootPath: h.dir('beta-limit') })
+    const ca = await h.host.ensureCell(a.id), cb = await h.host.ensureCell(b.id)
+    allowManual(ca); allowManual(cb)
+    const wa = await acceptManual(h, ca, 'alpha-limit')
+    const wb = await acceptManual(h, cb, 'beta-limit')
+    expect(h.agents.get(wa.sessionId)?.status).toBe('running')
+    expect(h.agents.has(wb.sessionId)).toBe(false)
+    expect(h.host.scheduler.queued(b.id)).toBe(1)
+
+    h.host.hostConfig.update({ globalMaxWorkers: 2 })
+    h.host.scheduler.refresh()
+    await vi.waitFor(() => expect(h!.agents.get(wb.sessionId)?.status).toBe('running'))
+    expect(h.agents.get(wa.sessionId)?.status).toBe('running')
+    expect(h.host.scheduler.active()).toBe(2)
+    expect(h.host.scheduler.queued(b.id)).toBe(0)
+  })
+
+  it('namespaces worker Sessions per project, decorates only the owning project session, and wraps worker shell tools', async () => {
+    h = await startHostRuntime()
+    h.host.hostConfig.update({ globalMaxWorkers: 2 })
+    const a = h.registry.create({ name: 'Alpha Sessions', rootPath: h.dir('alpha-sessions') })
+    const b = h.registry.create({ name: 'Beta Sessions', rootPath: h.dir('beta-sessions') })
+    const ca = await h.host.ensureCell(a.id), cb = await h.host.ensureCell(b.id)
+    allowManual(ca)
+    const first = await acceptManual(h, ca, 'alpha-session')
+    const sharedTicketId = first.ticketId
+    // Seed the same ticket id into B's own database and an existing worker agent in each project's namespace.
+    const stored = ca.store.tickets.get(sharedTicketId)!
+    const sharedTicket = { ...structuredClone(stored), execution: stored.execution ? { ...stored.execution,
+      directory: join(h.registry.stateDirOf(b.id), 'work', stored.execution.name) } : undefined }
+    cb.store.tickets.save(sharedTicket)
+    const workerA = workerSessionId(sharedTicketId, a.id)
+    const workerB = workerSessionId(sharedTicketId, b.id)
+    expect(workerA).not.toBe(workerB)
+    expect(first.sessionId).toBe(workerA)
+    await h.controller.create({ sessionId: workerB, cwd: b.rootPath, agentPreset: WORKER_PRESET })
+    await h.emitAgentCreated(workerB)
+
+    expect(ca.sessions.sessionRole(workerA)).toBe('worker')
+    expect(cb.sessions.sessionRole(workerB)).toBe('worker')
+    expect(ca.sessions.sessionRole(workerB)).toBeUndefined()
+    expect(cb.sessions.sessionRole(workerA)).toBeUndefined()
+    expect(h.tools.get(workerA)?.has('orchestrator_report')).toBe(true)
+    expect(h.tools.get(workerB)?.has('orchestrator_report')).toBe(true)
+    expect(h.tools.has(`worker-${sharedTicketId}`)).toBe(false)
+
+    await h.runTool(workerA, 'bash', { command: 'echo alpha' })
+    await h.runTool(workerB, 'pwsh', { command: 'Write-Host beta' })
+    expect(h.shellCalls).toEqual([
+      { sessionId: workerA, tool: 'bash', args: { command: `export SUPERAGENT_PROJECT_ID='${a.id}'; echo alpha` } },
+      { sessionId: workerB, tool: 'pwsh', args: { command: `$env:SUPERAGENT_PROJECT_ID='${b.id}'; Write-Host beta` } },
+    ])
+  })
+
+  it('reloads an unloaded cell on a DSH Session event and decorates the existing Session', async () => {
+    h = await startHostRuntime()
+    const project = h.registry.create({ name: 'Reload Session', rootPath: h.dir('reload-session') })
+    const cell = await h.host.ensureCell(project.id)
+    allowManual(cell)
+    const accepted = await acceptManual(h, cell, 'reload-session')
+    const agent = h.agents.get(accepted.sessionId)!
+    expect(h.tools.get(accepted.sessionId)?.has('orchestrator_report')).toBe(true)
+    // End the active work before unloading; the ticket and DSH Session persist.
+    cell.engine.stopTicket(accepted.ticketId, 'test teardown')
+    await cell.idle()
+    agent.status = 'idle'
+    h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+    await vi.waitFor(() => expect(cell.executor.activeCount()).toBe(0))
+    await h.host.unloadCell(project.id)
+    expect(h.host.cell(project.id)).toBeUndefined()
+    expect(h.tools.get(accepted.sessionId)?.has('orchestrator_report')).not.toBe(true)
+
+    await h.emitAgentCreated(accepted.sessionId)
+    await vi.waitFor(() => expect(h!.host.cell(project.id)).toBeDefined())
+    const reloaded = h.host.cell(project.id)!
+    await vi.waitFor(() => expect(h!.tools.get(accepted.sessionId)?.has('orchestrator_report')).toBe(true))
+    expect(reloaded.store.tickets.get(accepted.ticketId)).toBeDefined()
+    expect(reloaded.sessions.sessionRole(accepted.sessionId)).toBe('worker')
+
+    // Opening an existing persisted Session through session/created also reloads and adopts its agent.
+    await h.host.unloadCell(project.id)
+    expect(h.host.cell(project.id)).toBeUndefined()
+    h.emitSessionCreated(accepted.sessionId)
+    await vi.waitFor(() => expect(h!.host.cell(project.id)).toBeDefined())
+    await vi.waitFor(() => expect(h!.tools.get(accepted.sessionId)?.has('orchestrator_report')).toBe(true))
+  })
+
+  it('cancels waiters for a paused or archived project and restores them on resume', async () => {
+    h = await startHostRuntime()
+    h.host.hostConfig.update({ globalMaxWorkers: 1 })
+    const a = h.registry.create({ name: 'Alpha Archive', rootPath: h.dir('alpha-archive') })
+    const b = h.registry.create({ name: 'Beta Archive', rootPath: h.dir('beta-archive') })
+    const ca = await h.host.ensureCell(a.id), cb = await h.host.ensureCell(b.id)
+    allowManual(ca); allowManual(cb)
+    const wa = await acceptManual(h, ca, 'alpha-archive')
+    const wb = await acceptManual(h, cb, 'beta-archive')
+    expect(h.agents.get(wa.sessionId)?.status).toBe('running')
+    expect(h.host.scheduler.queued(b.id)).toBe(1)
+    expect(h.agents.has(wb.sessionId)).toBe(false)
+
+    await h.host.projectAction(b.id, 'pause')
+    expect(h.host.scheduler.queued(b.id)).toBe(0)
+    await h.host.projectAction(b.id, 'resume')
+    await vi.waitFor(() => expect(h!.host.scheduler.queued(b.id)).toBe(1))
+
+    await h.host.projectAction(b.id, 'archive')
+    expect(h.host.cell(b.id)).toBeUndefined()
+    expect(h.host.scheduler.queued(b.id)).toBe(0)
+    // Releasing A must not start the archived project's waiter.
+    const agentA = h.agents.get(wa.sessionId)!
+    agentA.status = 'idle'
+    h.ctx.emit('agent/status', { agent: agentA, status: 'idle' } as never)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(h.agents.has(wb.sessionId)).toBe(false)
+    expect(h.host.scheduler.active(b.id)).toBe(0)
+  })
+
+  it('waits for an in-flight unload before constructing a replacement cell', async () => {
+    h = await startHostRuntime()
+    const project = h.registry.create({ name: 'Unload Race', rootPath: h.dir('unload-race') })
+    const first = await h.host.ensureCell(project.id)
+    const unloading = h.host.unloadCell(project.id)
+    const second = await h.host.ensureCell(project.id)
+    await unloading
+    expect(second).not.toBe(first)
+    expect(h.host.cell(project.id)).toBe(second)
+    expect(second.project.id).toBe(project.id)
   })
 
   it('keeps legacy no-options Runtime behavior on the existing fixture', async () => {

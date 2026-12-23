@@ -22,7 +22,8 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine, Probe } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { DshExecutor, sourceTrigger, triggerMessage } from '../executor/dsh.ts'
+import { isManagedSession, masterSessionId, projectOfSession, ticketOfSession, workerSessionId } from './session-ids.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -292,18 +293,24 @@ export class Runtime implements SourceHost {
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
-      const logicalMasterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
+      const storedMasterId = store.get(KV.runtime.masterId)
+      const logicalMasterId = this.project.id === 'default'
+        ? storedMasterId ?? `orchestrator-${key(machine.stateDir)}`
+        : storedMasterId && projectOfSession(storedMasterId) === this.project.id
+          ? storedMasterId
+          : masterSessionId(this.project.id, 1, 'primary')
       store.set(KV.runtime.masterId, logicalMasterId)
       this.logicalMasterId = logicalMasterId
-      const governor = this.contextGovernor = new ContextGovernor({ kv: store, logicalMasterId, budgetTokens: CONTEXT_BUDGET_TOKENS })
+      const governor = this.contextGovernor = new ContextGovernor({ kv: store, logicalMasterId, budgetTokens: CONTEXT_BUDGET_TOKENS,
+        ...(this.project.id === 'default' ? {} : { physicalSessionIdForEpoch: (epoch: number) => masterSessionId(this.project.id, epoch, 'primary') }) })
       const security = this.security = new SecurityService({ kv: store })
       const metrics = this.metrics = new MetricsService({ kv: store })
       const notifications = this.notifications = new NotificationService({ kv: store })
       // Record provider-reported token usage from managed DSH Sessions only; non-orchestrator user Sessions are ignored.
       const disposeUsage = ctx.on('session/event', (session, event) => {
         if (event.type !== 'assistant/message' || !event.data.usage) return
-        const sessionId = String(session.id), ticketId = ticketOfSession(sessionId)
-        const managed = sessionId === runtime.masterId || sessionId === logicalMasterId || ticketId !== undefined
+        const sessionId = String(session.id), ticketId = ticketOfSession(sessionId, runtime.project.id)
+        const managed = sessionId === runtime.masterId || sessionId === logicalMasterId || isManagedSession(sessionId, runtime.project.id)
         if (!managed) return
         try {
           metrics.recordUsage({ sessionId, ...(ticketId ? { ticketId } : {}), inputTokens: event.data.usage.inputTokens,
@@ -330,13 +337,13 @@ export class Runtime implements SourceHost {
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands,
-        get masterId() { return runtime.masterId },
+        get masterId() { return runtime.masterId }, projectId: this.project.id,
         context: ctx, promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
         governance: { snapshot: () => runtime.snapshotContext(), session: () => runtime.contextGovernor.session(),
           checkpoints: () => runtime.contextGovernor.checkpoints(), pendingCandidates: () => runtime.contextGovernor.pendingCandidates() } }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'),
-        get masterId() { return runtime.masterId },
+        get masterId() { return runtime.masterId }, projectId: this.project.id,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
@@ -346,10 +353,13 @@ export class Runtime implements SourceHost {
         ...(cellOptions ? { reloadCell: () => { this.scheduleReload() } } : {}) })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger), maxWorkers: () => {
+        repliedTo: trigger => repliedTo({ store, sources }, trigger), projectId: this.project.id,
+        ...(cellOptions ? { scheduler: cellOptions.host.scheduler } : {}), maxWorkers: () => {
           const base = store.settings().executor.maxWorkers
           const quota = metrics.quotaConfig()
           if (cellOptions) {
+            // In cell mode the shared host scheduler enforces the registry project limit and host global limit.
+            if (cellOptions.host.scheduler) return base
             const projectLimit = cellOptions.project.maxWorkers ?? quota?.workspaceQuotas?.[cellOptions.project.id]?.maxWorkers
             return Math.min(base, quota?.globalMaxWorkers ?? base, projectLimit ?? base)
           }
@@ -388,7 +398,7 @@ export class Runtime implements SourceHost {
       const watchdog = this.watchdog = new WatchdogService({ store: store as never,
         requestStatus: ticketId => {
           if (runtime.engine.requestStatus(ticketId)) return true
-          const sessionId = workerSessionId(ticketId)
+          const sessionId = workerSessionId(ticketId, runtime.project.id)
           const agent = ctx.agents.get(sessionId as SessionId)
           if (!agent || agent.status !== 'running') return false
           void sessions.prompt(sessionId, `watchdog:${ticketId}:${now()}`, 'Status check from watchdog: report current progress or blocker.', 'steer').catch(() => {})
@@ -446,7 +456,7 @@ export class Runtime implements SourceHost {
       this.cleanup = new CleanupService({ store: store as never, stateDir: machine.stateDir,
         get executionRoot() { return runtime.executionRoot() } })
       this.sessionView = new SessionViewService({ store: { tickets: store.tickets, get: store.get.bind(store) } as never,
-        ctx: ctx as never, masterId: logicalMasterId, governor })
+        ctx: ctx as never, masterId: logicalMasterId, governor, projectId: this.project.id })
       this.githubDiagnostics = new GithubDiagnosticsService({ commands: () => runtime.commands, settings: () => runtime.store.settings(),
         configured: () => runtime.setup.configured(),
         get repository() { return runtime.setup.configured() ? runtime.setup.deployment.repository : undefined } })
@@ -515,7 +525,9 @@ export class Runtime implements SourceHost {
   /** Rotates the physical main Session while preserving the logical Router identity and restores it from the current snapshot. */
   async rolloverMasterSession(nextPhysicalId?: string): Promise<ContextRollover & { session: ContextSession }> {
     const before = this.contextGovernor.session()
-    const expected = `${before.logicalMasterId}-e${before.epoch + 1}`
+    const expected = this.project.id === 'default'
+      ? `${before.logicalMasterId}-e${before.epoch + 1}`
+      : masterSessionId(this.project.id, before.epoch + 1, 'primary')
     if (nextPhysicalId !== undefined && nextPhysicalId !== expected) {
       throw new Error(`nextPhysicalId must be ${expected}`)
     }
@@ -638,7 +650,7 @@ export class Runtime implements SourceHost {
   }
   /** Archives an ended ticket's worker Session after executor stop has settled, retrying briefly while it is active. */
   private scheduleWorkerArchive(ticketId: string): void {
-    const sessionId = workerSessionId(ticketId)
+    const sessionId = workerSessionId(ticketId, this.project.id)
     const attempt = async (remaining: number): Promise<void> => {
       const agent = this.ctx.agents.get(sessionId as SessionId)
       if (agent && agent.status !== 'idle' && remaining > 0) {
@@ -653,7 +665,7 @@ export class Runtime implements SourceHost {
   executionRoot(): string { return this.store.settings().executor.directory || join(this.machine.stateDir, 'work') }
   /** Archives/removes DSH Workspace registrations for Worker directories via the DSH API. */
   async cleanupWorkerWorkspaces(dryRun: boolean): Promise<string[]> {
-    const list = await bootstrapGuard(this.ctx as never, this.executionRoot(), { dryRun })
+    const list = await bootstrapGuard(this.ctx as never, this.executionRoot(), { dryRun, projectId: this.project.id })
     try { this.security.audit({ action: 'cleanup.workerWorkspaces', outcome: 'ok', detail: { dryRun, ids: list } }) } catch { /* best effort */ }
     return list
   }
@@ -696,7 +708,7 @@ export class Runtime implements SourceHost {
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
-    void bootstrapGuard(this.ctx as never, this.executionRoot()).catch(() => { /* startup guard is best effort */ })
+    void bootstrapGuard(this.ctx as never, this.executionRoot(), { projectId: this.project.id }).catch(() => { /* startup guard is best effort */ })
     this.executor.resume()
     this.passes.start()
     this.effects.start()
@@ -711,6 +723,7 @@ export class Runtime implements SourceHost {
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
+      projectId: runtime.project.id,
       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.modelController.catalog(),
       workspaces: this.workspaces, contextGovernor: this.contextGovernor, security: this.security, notifications: this.notifications,
       metrics: this.metrics, watchdog: this.watchdog, ops: this.ops, cleanup: this.cleanup, sessionView: this.sessionView,
@@ -732,7 +745,7 @@ export class Runtime implements SourceHost {
     const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
+      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id, this.project.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])

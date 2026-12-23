@@ -1,7 +1,7 @@
 /** Read projections and safe opening boundaries for the main Session and per-ticket worker Sessions. */
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { Ticket } from '../core/index.ts'
-import { ticketOfSession, workerSessionId } from '../executor/dsh.ts'
+import { isManagedSession, ticketOfSession, workerSessionId } from './session-ids.ts'
 import type { Key } from '../kv.ts'
 import { transcriptEntry } from './context.ts'
 
@@ -113,6 +113,8 @@ export interface SessionViewOptions {
   governor?: SessionGovernorLike
   now?: () => string
   knownSessionIds?: (id: string) => boolean
+  /** Project namespace for worker Session IDs; omitted means the legacy default project. */
+  projectId?: string
 }
 
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -191,6 +193,7 @@ export class SessionViewService {
   private readonly masterId: string
   private readonly governor?: SessionGovernorLike
   private readonly knownSessionIds?: (id: string) => boolean
+  private readonly projectId: string
   private readonly now: () => string
 
   constructor(options: SessionViewOptions) {
@@ -199,6 +202,7 @@ export class SessionViewService {
     this.masterId = options.masterId
     this.governor = options.governor
     this.knownSessionIds = options.knownSessionIds
+    this.projectId = options.projectId ?? 'default'
     this.now = options.now ?? (() => new Date().toISOString())
   }
 
@@ -237,10 +241,10 @@ export class SessionViewService {
   async transcript(sessionId: string, options: { limit?: number } = {}): Promise<TranscriptView> {
     const master = this.resolveLogicalMaster()
     const isMaster = sessionId === this.masterId || sessionId === master.logicalMasterId || sessionId === master.physicalSessionId
-    if (!isMaster && !sessionId.startsWith('worker-')) throw new Error(`Session is not managed by dsh-superagent: ${sessionId}`)
+    if (!isMaster && !isManagedSession(sessionId, this.projectId)) throw new Error(`Session is not managed by dsh-superagent: ${sessionId}`)
     const persistence = this.ctx.sessionPersistence
     if (!persistence) throw new Error('Session persistence is not available')
-    const ticketId = isMaster ? undefined : ticketOfSession(sessionId)
+    const ticketId = isMaster ? undefined : ticketOfSession(sessionId, this.projectId)
     const role: SessionSummary['role'] = isMaster ? 'master' : 'worker'
     const limit = options.limit === undefined ? 200 : Math.max(0, Math.floor(options.limit))
     await persistence.flush()
@@ -288,7 +292,7 @@ export class SessionViewService {
   async open(sessionId: string): Promise<OpenSessionResult> {
     const master = this.resolveLogicalMaster()
     const managed = sessionId === this.masterId || sessionId === master.logicalMasterId
-      || sessionId === master.physicalSessionId || sessionId.startsWith('worker-')
+      || sessionId === master.physicalSessionId || isManagedSession(sessionId, this.projectId)
     if (!managed) throw new Error(`Session is not managed by dsh-superagent: ${sessionId}`)
     const known = this.knownSessionIds
       ? this.knownSessionIds(sessionId)
@@ -322,7 +326,7 @@ export class SessionViewService {
   }
 
   private workerSummary(ticket: Ticket): SessionSummary {
-    const id = workerSessionId(ticket.id)
+    const id = workerSessionId(ticket.id, this.projectId)
     const agent = this.getAgent(id)
     const state = ticket.ended ? 'ended' : agentState(agent)
     const execution = ticket.execution as { model?: unknown } | undefined

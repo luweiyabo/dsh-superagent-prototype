@@ -1,5 +1,7 @@
 /** Shared multi-project host runtime: registry, host configuration, project cells, scheduler, and host environment. */
 import { Service, type Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { join, resolve } from 'node:path'
 import { HealthBoard } from '../infra/health.ts'
@@ -36,9 +38,13 @@ export class HostRuntime extends Service implements SourceHost {
   private readonly restart: () => void
   private readonly hostStopped = new AbortController()
   private readonly loading = new Map<string, Promise<Runtime>>()
+  /** In-flight cell stops by project id; concurrent loads wait for the old cell to release its state lock first. */
+  private readonly unloading = new Map<string, Promise<void>>()
   private readonly reloading = new Map<string, Promise<Runtime | undefined>>()
   private readonly hostKinds = new Map<string, SourceKind>()
   private readonly cellKindDisposers = new Map<string, Map<string, () => void>>()
+  private readonly disposeAgentCreated: () => void
+  private readonly disposeSessionCreated: () => void
   private registryStore?: ProjectRegistry
   private hostConfigStore?: HostConfigStore
   private environments?: ProjectEnvironmentStore
@@ -68,6 +74,9 @@ export class HostRuntime extends Service implements SourceHost {
         for (const cell of this.cells.values()) this.detachKind(cell.project.id, kind.kind)
       }
     })
+    // Host-level DSH listeners stay active while cells hibernate/unload and lazily load/decorate the owning cell first.
+    this.disposeAgentCreated = ctx.on('agent/created', async ({ agent }) => { await this.adoptAgent(agent); return undefined })
+    this.disposeSessionCreated = ctx.on('session/created', session => { this.loadSessionCell(session) })
     this.ready = this.initialize()
   }
 
@@ -92,7 +101,7 @@ export class HostRuntime extends Service implements SourceHost {
     const stateDir = resolve(this.machine.stateDir)
     // Migration must finish before the registry is constructed; a failure rejects ready instead of starting empty.
     await migrateLegacyProjects({ stateDir })
-    this.registryStore = new ProjectRegistry({ stateDir, onChange: () => { this.scheduler.refresh() } })
+    this.registryStore = new ProjectRegistry({ stateDir, onChange: () => { this.registryChanged() } })
     this.hostConfigStore = new HostConfigStore({ stateDir, onChange: () => { this.scheduler.refresh() } })
     this.environments = new ProjectEnvironmentStore({ hostStateDir: stateDir })
     await this.ensureHostEnvironment()
@@ -105,6 +114,66 @@ export class HostRuntime extends Service implements SourceHost {
         this.ctx.logger.warn('dsh-superagent could not load the default project cell: %s', String(error))
       }
     }
+  }
+
+  /** Refreshes shared capacity and cancels or restores project waiters when registry records change. */
+  private registryChanged(): void {
+    this.scheduler.refresh()
+    for (const cell of this.cells.values()) {
+      const status = this.registryStore?.get(cell.project.id)?.status
+      if (status === 'active') cell.executor.resumeWaiters()
+      else cell.executor.cancelWaiters()
+    }
+  }
+
+  /** Resolves the project owning a Session cwd from its canonical root or per-project environment roots. */
+  private projectForCwd(cwd: string): ProjectRecord | undefined {
+    const matched = this.registryStore?.matchRoot(cwd)
+    if (matched) return matched
+    const environment = this.environments?.resolveByCwd(cwd)
+    return environment ? this.registryStore?.get(environment.projectId) : undefined
+  }
+
+  /** Reads a Session or Agent's recorded working directory. */
+  private sessionCwd(value: { session?: { header?: { cwd?: unknown } }; header?: { cwd?: unknown } }): string | undefined {
+    const cwd = value.session?.header?.cwd ?? value.header?.cwd
+    return typeof cwd === 'string' && cwd ? cwd : undefined
+  }
+
+  /** Lazily loads the owning project cell and decorates an existing DSH agent before its turn starts. */
+  private async adoptAgent(agent: Agent): Promise<void> {
+    if (this.closing) return
+    const cwd = this.sessionCwd(agent as unknown as { session?: { header?: { cwd?: unknown } } })
+    if (!cwd) return
+    if (!this.initialized) await this.ready.catch(() => undefined)
+    if (!this.initialized || this.closing) return
+    const project = this.projectForCwd(cwd)
+    if (!project || project.status === 'archived') return
+    try {
+      const cell = await this.ensureCell(project.id)
+      if (this.closing) return
+      await cell.sessions.adopt(agent)
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not adopt Session %s for project %s: %s', agent.id, project.id, String(error))
+    }
+  }
+
+  /** Loads and decorates the owning cell when an existing DSH Session is opened or announced. */
+  private loadSessionCell(session: Session): void {
+    if (this.closing) return
+    const cwd = this.sessionCwd(session)
+    if (!cwd) return
+    void this.ready.then(async () => {
+      if (!this.initialized || this.closing) return
+      const project = this.projectForCwd(cwd)
+      if (!project || project.status === 'archived') return
+      const cell = await this.ensureCell(project.id)
+      if (this.closing) return
+      const agent = this.ctx.agents.get(session.id)
+      if (agent) await cell.sessions.adopt(agent)
+    }).catch(error => {
+      this.ctx.logger.warn('dsh-superagent could not load the cell for Session %s: %s', String(session.id), String(error))
+    })
   }
 
   private async ensureHostEnvironment(): Promise<void> {
@@ -165,6 +234,9 @@ export class HostRuntime extends Service implements SourceHost {
     const registry = this.registryStore
     if (!registry) throw new Error('HostRuntime is not ready')
     if (this.closing) throw new Error('HostRuntime is stopping')
+    const pendingUnload = this.unloading.get(project.id)
+    if (pendingUnload) await pendingUnload.catch(() => { /* The replacement cell can still try to load. */ })
+    if (this.closing) throw new Error('HostRuntime is stopping')
     const probe = this.probe
     if (!probe) throw new Error('Host environment is not installed')
     const hostStateDir = registry.stateDir
@@ -219,16 +291,26 @@ export class HostRuntime extends Service implements SourceHost {
 
   /** Stops and removes a project's cell while preserving its database for a later load. */
   async unloadCell(projectId: string): Promise<void> {
-    const inFlight = this.loading.get(projectId)
-    if (inFlight) await inFlight.catch(() => { /* A concurrent load may fail while unloading. */ })
-    const cell = this.cells.get(projectId)
-    if (!cell) return
-    this.cells.delete(projectId)
-    try {
-      await cell.stop()
-    } finally {
-      this.disposeCellKinds(projectId)
-      this.scheduler.refresh()
+    for (;;) {
+      const inFlight = this.loading.get(projectId)
+      if (inFlight) { await inFlight.catch(() => { /* A concurrent load may fail while unloading. */ }); continue }
+      const pending = this.unloading.get(projectId)
+      if (pending) { await pending.catch(() => { /* Wait for the earlier stop to release its state lock. */ }); continue }
+      const cell = this.cells.get(projectId)
+      if (!cell) return
+      this.cells.delete(projectId)
+      cell.executor.cancelWaiters()
+      const unload = (async () => {
+        try {
+          await cell.stop()
+        } finally {
+          this.disposeCellKinds(projectId)
+          this.scheduler.refresh()
+        }
+      })()
+      this.unloading.set(projectId, unload)
+      try { await unload } finally { if (this.unloading.get(projectId) === unload) this.unloading.delete(projectId) }
+      return
     }
   }
 
@@ -277,8 +359,9 @@ export class HostRuntime extends Service implements SourceHost {
       cell.project.updatedAt = record.updatedAt
       if (record.archivedAt !== undefined) cell.project.archivedAt = record.archivedAt
       else delete cell.project.archivedAt
+      if (action === 'pause') cell.executor.cancelWaiters()
+      else if (action === 'resume') { cell.executor.resumeWaiters(); cell.passes.request() }
     }
-    if (action === 'resume') cell?.passes.request()
     this.scheduler.refresh()
     return record
   }
@@ -334,8 +417,11 @@ export class HostRuntime extends Service implements SourceHost {
       await this.ready.catch(() => undefined)
       await Promise.allSettled([...this.loading.values()].map(load => load.catch(() => undefined)))
       await Promise.allSettled([...this.cells.keys()].map(projectId => this.unloadCell(projectId)))
+      await Promise.allSettled([...this.unloading.values()].map(unload => unload.catch(() => undefined)))
       await Promise.allSettled([...this.reloading.values()].map(reload => reload.catch(() => undefined)))
     } finally {
+      try { this.disposeAgentCreated() } catch { /* Best effort listener removal. */ }
+      try { this.disposeSessionCreated() } catch { /* Best effort listener removal. */ }
       const restore = this.restoreEnvironment
       this.restoreEnvironment = undefined
       try { restore?.() } catch (error) { this.ctx.logger.warn('dsh-superagent could not restore the host environment: %s', String(error)) }

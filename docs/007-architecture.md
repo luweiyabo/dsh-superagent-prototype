@@ -24,7 +24,7 @@ flowchart TB
   effects --> store
 ```
 
-`HostRuntime` (`src/app/host.ts`) is the shared host composition root: it migrates legacy state, owns the project registry and host configuration, installs the shared host environment once, schedules worker slots, and lazily creates one isolated `Runtime` cell per project. `Runtime` (`src/app/runtime.ts`) constructs one application instance — a legacy single-project runtime or a project cell — supplies dependencies, and owns its startup and shutdown. `Engine` constructs its own internal parts. The Executor and Assessor call back into the Engine, so Runtime gives them getters rather than requiring construction in a circular order.
+`HostRuntime` (`src/app/host.ts`) is the shared host composition root: it migrates legacy state, owns the project registry and host configuration, installs the shared host environment once, schedules worker slots, and lazily creates one isolated `Runtime` cell per project. It installs host-level DSH `agent/created` and `session/created` listeners that resolve a Session cwd to its project, load the owning cell, and adopt/decorate existing Sessions even after hibernation; concurrent loads wait for a pending unload, and registry/config changes refresh the shared scheduler and cancel or restore project waiters. `Runtime` (`src/app/runtime.ts`) constructs one application instance — a legacy single-project runtime or a project cell — supplies dependencies, namespaces its DSH Session IDs, and owns its startup and shutdown. `Engine` constructs its own internal parts. The Executor and Assessor call back into the Engine, so Runtime gives them getters rather than requiring construction in a circular order.
 
 ### Runtime
 
@@ -198,9 +198,9 @@ That context supplies deployment and commands, setup readiness (`ready`, `config
 
 `DshExecutor` (`src/executor/dsh.ts`) provides one Session and directory per Ticket. `start` and `deliver` enqueue `launch` and `delivery` effects. `stop` cancels the turn through `Store.afterCommit`, so a rolled-back end does not stop the worker.
 
-`prepare(ticket, outcome)` supplies the Engine's `prepareTicket` hook: short name, directory and `ticketExecution` assignment text. `workerSessionId(ticket.id)` derives the Session id.
+`prepare(ticket, outcome)` supplies the Engine's `prepareTicket` hook: short name, directory and `ticketExecution` assignment text. `workerSessionId(ticketId, projectId)` in `src/app/session-ids.ts` derives the project-namespaced Session id (`worker-<ticketId>` stays legacy/default). `ticketOfSession`, `projectOfSession` and `isManagedSession` enforce project ownership in every listener and view.
 
-`WorkerSlots` reserves capacity before a launch or a delivery that wakes an idle worker. A human message can use one slot beyond `maxWorkers`, and wakes have priority over launches. `activeCount` supplies panel load.
+`WorkerSlots` reserves capacity before a launch or a delivery that wakes an idle worker. In legacy mode a human message can use one slot beyond `maxWorkers`, and wakes have priority over launches. In a project cell the shared `WorkerScheduler` grants a lease for the worker's full active lifetime — from launch/wake through background work until idle, hand-off, stop, ticket end or shutdown — and queued launches/wakes wait on `scheduler.acquire` without polling; pause/archive/unload aborts those waits. `activeCount` supplies panel load.
 
 Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
 
@@ -232,7 +232,7 @@ Validation inherits an omitted base from the saved override, drops removed parts
 
 ### Sessions
 
-`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
+`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions; `adopt` lets `HostRuntime` decorate reopened existing Sessions, and `sessionRole` tracks primary/fallback/entry/worker roles per cell. Worker Sessions shadow inherited `bash`/`pwsh` tools with wrappers that prefix commands with a non-secret `SUPERAGENT_PROJECT_ID`, preserving arguments and output semantics.
 
 `prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
@@ -313,8 +313,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/ids.ts` | `key`: ids derived from their inputs, equal for equal inputs |
 | `src/core/memory.ts` | `MemoryRepositories`: the Store's repositories in memory, in the Store's order and with its nested rollback, for domain tests |
 | `src/core/index.ts` | The core's exports |
-| `src/app/runtime.ts` | The Runtime composition root for legacy single-project mode and one project cell, with its start and stop |
-| `src/app/host.ts` | `HostRuntime`: shared host lifecycle, migration-before-ready, project registry/host config, lazy cell load/unload and error isolation, project actions, scheduler wiring, host environment install/restore, and temporary SourceHost facade |
+| `src/app/runtime.ts` | The Runtime composition root for legacy single-project mode and one project cell, with project-scoped Session IDs, scheduler lease wiring, and its start and stop |
+| `src/app/host.ts` | `HostRuntime`: shared host lifecycle, migration-before-ready, project registry/host config, lazy cell load/unload and error isolation, host-level DSH Session listeners and adoption, project actions, scheduler wiring and waiter cancellation, host environment install/restore, and temporary SourceHost facade |
+| `src/app/session-ids.ts` | Project-namespaced DSH Session IDs (legacy/default and `superagent-`/namespaced worker formats), reverse lookup, ownership checks and role inference |
 | `src/app/setup.ts` | Legacy single-project Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/project-setup.ts` | Per-project `ProjectSetup` capability resolution (GitHub/Feishu optional, authoritative registry repository, no global env mutation), cell account checks with `reloadCell`, and `installHostEnvironment` for the host dispatcher/gitconfig applied once |
 | `src/app/passes.ts` | Passes, the pass scheduler |
@@ -332,7 +333,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions |
+| `src/app/sessions.ts` | Sessions: prompt/tool/skill decoration, Session adoption and roles, and worker shell identity wrappers |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
@@ -473,7 +474,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/project-env.spec.ts` | Per-project environment store, overlap rejection, canonical cwd resolution, host dispatcher identity checks and blocked commands, gitconfig includeIf credential routing, and permissions |
 | `tests/project-migration.spec.ts` | Legacy state migration: checksummed backup including WAL-only writes, journal crash recovery and partial rerun, default and non-default workspace settings/operator/quota/audit/work paths, environment entries, missing workspace warnings, idempotence and symlink/id escape rejection |
 | `tests/host-config.spec.ts` | Host configuration defaults, validation and persistence |
-| `tests/multi-project-runtime.spec.ts` | `HostRuntime` project-cell isolation, non-code local flows and blocking setup problems, pause/resume/archive/restore actions, archived refusal, unload/reload and error isolation, single cell reload on account change, project-scoped ops backups, host environment install/restore, source facade registration/context, migration-before-ready success and rejection, and legacy Runtime compatibility |
+| `tests/multi-project-runtime.spec.ts` | `HostRuntime` project-cell isolation, non-code local flows and blocking setup problems, pause/resume/archive/restore actions, archived refusal, unload/reload and error isolation, single cell reload on account change, project-scoped ops backups, host environment install/restore, source facade registration/context, migration-before-ready success and rejection, legacy Runtime compatibility, shared worker limits and prompt waiter release, scheduler refresh, per-project Session namespacing and worker shell wrappers, host Session-event reload/adoption, and waiter cancellation on pause/archive |
+| `tests/session-ids.spec.ts` | Project-namespaced DSH Session IDs: legacy/default compatibility, non-default master/fallback/entry/worker formats, hyphenated project and hex ticket reverse lookup, ownership checks, and malformed IDs |
 | `tests/worker-scheduler.spec.ts` | Shared worker slots: global and per-project limits, weighted round-robin fairness, abort, idempotent release and refresh |
 | `tests/intake.spec.ts` | Chat Intake clarification/proposal/confirmation, idempotency, rejection, receipts and source kind |
 | `tests/dsh-source.spec.ts` | DSH SourceKind, deterministic triggers, operator settings block with DSH allowlist sync and audit, and held replies |

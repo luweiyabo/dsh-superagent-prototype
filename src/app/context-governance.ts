@@ -71,6 +71,8 @@ export interface ContextGovernorOptions {
   compactThreshold?: number
   estimateTokens?: (value: unknown) => number
   now?: () => string
+  /** Optional project-namespaced physical Session id for each rollover epoch; defaults to legacy `${logicalMasterId}-e${epoch}`. */
+  physicalSessionIdForEpoch?: (epoch: number) => string
 }
 
 const DEFAULT_BUDGET_TOKENS = 8000
@@ -119,6 +121,7 @@ export class ContextGovernor {
   private readonly compactThreshold: number
   private readonly estimate: (value: unknown) => number
   private readonly now: () => string
+  private readonly physicalSessionIdForEpoch?: (epoch: number) => string
   private readonly prefix: string
   private readonly sessionKey: string
   private readonly snapshotKey: string
@@ -144,6 +147,7 @@ export class ContextGovernor {
     this.compactThreshold = compactThreshold
     this.estimate = options.estimateTokens ?? estimateContextTokens
     this.now = options.now ?? (() => new Date().toISOString())
+    this.physicalSessionIdForEpoch = options.physicalSessionIdForEpoch
     this.prefix = `context:${this.logicalMasterId}:`
     this.sessionKey = `${this.prefix}session`
     this.snapshotKey = `${this.prefix}snapshot`
@@ -256,7 +260,7 @@ export class ContextGovernor {
       return { from: current.physicalSessionId, to: trimmed, epoch, at }
     }
     const epoch = current.epoch + 1
-    const to = `${this.logicalMasterId}-e${epoch}`
+    const to = this.physicalSessionIdForEpoch?.(epoch) ?? `${this.logicalMasterId}-e${epoch}`
     const next: ContextSession = { logicalMasterId: this.logicalMasterId, physicalSessionId: to, epoch }
     this.kv.set(this.sessionKey, next)
     return { from: current.physicalSessionId, to, epoch, at }

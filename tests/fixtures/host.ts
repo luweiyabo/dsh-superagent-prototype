@@ -313,6 +313,8 @@ export async function startHostRuntime(options: { seed?: (directory: string) => 
   options.seed?.(directory)
   const agents = new Map<string, FakeAgent>()
   const tools = new Map<string, Map<string, RegisteredTool>>()
+  /** Calls received by the inherited parent `bash`/`pwsh` tools, proving how worker shell wrappers rewrite commands. */
+  const shellCalls: { sessionId: string; tool: 'bash' | 'pwsh'; args: Record<string, unknown> }[] = []
   const deliveries = vi.fn<(request: Delivery) => void>()
   const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
   const sessionHeaders = new Map<string, { cwd?: string; agentPreset?: string; workspaceId?: string }>()
@@ -392,7 +394,17 @@ export async function startHostRuntime(options: { seed?: (directory: string) => 
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
-      agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
+      const parentShell = (tool: 'bash' | 'pwsh') => ({
+        name: tool, description: `${tool} shell`,
+        parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+        output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value) }] },
+        execute: async (args: unknown) => {
+          shellCalls.push({ sessionId, tool, args: structuredClone(args) as Record<string, unknown> })
+          return { stdout: '', stderr: '', exitCode: 0 }
+        },
+      })
+      const parentTools = new Map<string, unknown>([['bash', parentShell('bash')], ['pwsh', parentShell('pwsh')]])
+      agentCtx.reflect.provide('tools', { register, get: (name: string) => parentTools.get(name), restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
       agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
@@ -501,6 +513,18 @@ export async function startHostRuntime(options: { seed?: (directory: string) => 
   const archiveSession = async (sessionId: string, options: { stopActivity?: boolean } = { stopActivity: true }) => {
     await workspaceRegistry.archiveSession(sessionId, options)
   }
+  /** Re-announces an existing DSH agent as DSH does when a Session is reopened, without creating a new agent. */
+  const emitAgentCreated = async (sessionId: string): Promise<void> => {
+    const agent = agents.get(sessionId)
+    if (!agent) throw new Error(`Unknown agent: ${sessionId}`)
+    await ctx.parallel('agent/created', { agent, source: 'resume' } as never)
+  }
+  /** Announces a live Session as `session/created`, as DSH does when a persisted Session is loaded. */
+  const emitSessionCreated = (sessionId: string): void => {
+    const agent = agents.get(sessionId) as unknown as { session?: unknown } | undefined
+    if (!agent?.session) throw new Error(`Unknown Session: ${sessionId}`)
+    ctx.emit('session/created', agent.session as never)
+  }
   const stop = async () => {
     try { await host.stop() } finally {
       vi.restoreAllMocks()
@@ -510,6 +534,7 @@ export async function startHostRuntime(options: { seed?: (directory: string) => 
   return {
     directory, dir, host, registry, originalPath, api, stop, ctx, agents, tools, deliveries, runTool, controller, modelController,
     persistence, subprocess, webServer, jobs, subagents, workspaceRegistry, workspaceSessions, sessionHeaders, archiveSession, restarts,
+    shellCalls, emitAgentCreated, emitSessionCreated,
   }
 }
 export type HostRuntimeHost = Awaited<ReturnType<typeof startHostRuntime>>
