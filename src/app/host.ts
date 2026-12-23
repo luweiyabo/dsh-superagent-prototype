@@ -316,8 +316,13 @@ export class HostRuntime extends Service implements SourceHost {
     await this.unloadCellInternal(projectId, false)
   }
 
-  /** Stops and removes a project's cell regardless of active work, for archive and host shutdown. */
+  /** Stops and removes a project's cell regardless of active work, for reload, archive and host shutdown. */
   private async forceUnloadCell(projectId: string): Promise<void> {
+    const cell = this.cells.get(projectId)
+    if (cell && !cell.hasActiveWork()) {
+      await this.unloadCell(projectId)
+      return
+    }
     await this.unloadCellInternal(projectId, true)
   }
 
@@ -365,7 +370,7 @@ export class HostRuntime extends Service implements SourceHost {
       await this.forceUnloadCell(projectId)
       return undefined
     }
-    await this.unloadCell(projectId)
+    await this.forceUnloadCell(projectId)
     if (this.closing) return undefined
     return this.ensureCell(projectId)
   }

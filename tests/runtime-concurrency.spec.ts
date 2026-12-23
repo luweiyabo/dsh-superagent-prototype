@@ -4,6 +4,7 @@ import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
 import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+import { WorkerScheduler } from '../src/app/worker-scheduler.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
@@ -864,6 +865,16 @@ describe('the Executor\'s parts', () => {
     expect(slots.used()).toBe(2)
     slots.reserve('t4', 'launch')
     expect(slots.used()).toBe(3)
+  })
+  it('releases a scheduler lease when an idle observation happened before a landed start finished', () => {
+    const scheduler = new WorkerScheduler({ globalMaxWorkers: () => 1, projectLimit: () => 1 })
+    const slots = new WorkerSlots(() => [], () => 1, { scheduler, projectId: 'a' })
+    slots.reserve('t1', 'launch')
+    expect(scheduler.active('a')).toBe(1)
+    // The worker went idle while the launch reservation was still held, then launch returned successfully.
+    slots.settle('t1')
+    slots.free('t1', true)
+    expect(scheduler.active('a')).toBe(0)
   })
   it('wakes a worker for a person\'s message in the one slot beyond the limit, and ahead of launches once a slot frees up', () => {
     const running = ['t1', 't2', 't3']

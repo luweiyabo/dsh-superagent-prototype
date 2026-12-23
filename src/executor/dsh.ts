@@ -182,6 +182,8 @@ export class WorkerSlots {
   private readonly starting = new Map<string, 'launch' | 'wake' | 'person'>()
   /** Tickets whose startup landed but have not yet been observed running or idle; their scheduler lease is retained until confirmed. */
   private readonly pendingStart = new Set<string>()
+  /** Tickets observed idle while their start reservation was still held, so a later landed `free` releases instead of waiting again. */
+  private readonly startIdle = new Set<string>()
   /** Full-lifetime scheduler leases held by active or starting tickets when scheduler mode is enabled. */
   private readonly leases = new Map<string, SlotLease>()
   private readonly scheduler?: { scheduler: WorkerScheduler; projectId: string }
@@ -218,6 +220,7 @@ export class WorkerSlots {
     if (this.starting.has(ticketId)) { lease?.release(); return }
     if (this.scheduler) {
       this.pendingStart.delete(ticketId)
+      this.startIdle.delete(ticketId)
       if (lease) {
         if (this.leases.has(ticketId)) lease.release()
         else this.leases.set(ticketId, lease)
@@ -237,24 +240,29 @@ export class WorkerSlots {
   adoptLease(ticketId: string, lease: SlotLease): void {
     if (!this.scheduler) { lease.release(); return }
     this.pendingStart.delete(ticketId)
+    this.startIdle.delete(ticketId)
     if (this.leases.has(ticketId)) lease.release()
     else this.leases.set(ticketId, lease)
   }
   /**
    * Releases `ticketId`'s starting slot once its worker session is running or the launch/wake attempt has ended.
-   * A successful (`landed`) start keeps its scheduler lease reserved until running or idle is observed.
+   * A successful (`landed`) start keeps its scheduler lease reserved until running or idle is observed; an idle
+   * observation while the start reservation was still held means the worker already finished.
    */
   free(ticketId: string, landed = false): void {
+    const idleSeen = this.startIdle.delete(ticketId)
     this.starting.delete(ticketId)
-    if (this.scheduler && landed && this.leases.has(ticketId) && !this.running().includes(ticketId)) this.pendingStart.add(ticketId)
+    if (this.scheduler && landed && !idleSeen && this.leases.has(ticketId) && !this.running().includes(ticketId)) this.pendingStart.add(ticketId)
     this.releaseIfIdle(ticketId)
   }
   /** Confirms that a started worker is running, clearing any pending-start hold while keeping its lease active. */
   confirmRunning(ticketId: string): void {
     this.pendingStart.delete(ticketId)
+    this.startIdle.delete(ticketId)
   }
   /** Confirms an idle observation for `ticketId`, releasing its lease when no active turn/settling work remains. */
   settle(ticketId: string): void {
+    if (this.starting.has(ticketId)) this.startIdle.add(ticketId)
     this.pendingStart.delete(ticketId)
     this.releaseIfIdle(ticketId)
   }
@@ -268,12 +276,14 @@ export class WorkerSlots {
   release(ticketId: string): void {
     this.starting.delete(ticketId)
     this.pendingStart.delete(ticketId)
+    this.startIdle.delete(ticketId)
     this.releaseLease(ticketId)
   }
   /** Releases every starting reservation and scheduler lease, e.g. during shutdown. */
   releaseAll(): void {
     this.starting.clear()
     this.pendingStart.clear()
+    this.startIdle.clear()
     for (const lease of this.leases.values()) lease.release()
     this.leases.clear()
   }

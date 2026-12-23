@@ -251,6 +251,32 @@ describe('HostRuntime project cells', () => {
     expect(h.host.cell(project.id)).toBe(fresh)
   })
 
+  it('force-reloads an active cell when a setup-read settings block changes', async () => {
+    h = await startHostRuntime()
+    h.host.sources.register(githubKind)
+    const project = h.registry.create({ name: 'Reloading Active', rootPath: h.dir('reload-active') })
+    const cell = await h.host.ensureCell(project.id)
+    allowManual(cell)
+    const accepted = await acceptManual(h, cell, 'reload-active')
+    expect(cell.hasActiveWork()).toBe(true)
+    expect(h.agents.get(accepted.sessionId)?.status).toBe('running')
+    const settings = cell.store.settings()
+    cell.store.saveSettings(SettingsSchema.parse({ ...settings, sources: {
+      ...settings.sources, github: { enabled: false, config: { repository: '', cli: '' } },
+    } }))
+    const block = cell.settings.block('source:github')
+    const unload = vi.spyOn(h.host, 'unloadCell')
+    const result = await cell.settings.save('source:github', { enabled: false, config: { repository: '', cli: '/opt/new-gh' } },
+      block.revision, 'panel')
+    expect(result.restarting).toBe(true)
+    await vi.waitFor(() => { expect(h!.host.cell(project.id)).not.toBe(cell) })
+    const fresh = h.host.cell(project.id)!
+    await vi.waitFor(() => expect(fresh.store.settings().sources.github?.config.cli).toBe('/opt/new-gh'))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(unload).not.toHaveBeenCalled()
+    expect(h.host.cell(project.id)).toBe(fresh)
+  })
+
   it('installs host environment once, keeps cell operations from changing it, and restores it on stop', async () => {
     const keys = ['PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_TERMINAL_PROMPT',
       'GH_TOKEN', 'GITHUB_TOKEN', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS',
