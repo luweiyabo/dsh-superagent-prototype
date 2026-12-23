@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { isValidProjectId } from './projects.ts'
 
 export type BindingKind = 'github-repo' | 'feishu-chat' | 'feishu-dm' | 'feishu-wildcard' | 'dsh-session'
 export interface EntryBinding { kind: BindingKind; key: string; projectId: string }
@@ -16,7 +17,6 @@ interface EntryBindingFile {
 }
 
 const BINDING_KINDS: readonly BindingKind[] = ['github-repo', 'feishu-chat', 'feishu-dm', 'feishu-wildcard', 'dsh-session']
-const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const BOT_KEY_PATTERN = /^[A-Za-z0-9_.:-]+$/
 const CHAT_ID_PATTERN = /^oc_[A-Za-z0-9]+$/
@@ -29,7 +29,7 @@ const sortBindings = (bindings: EntryBinding[]): EntryBinding[] =>
 function normalizeProjectId(value: unknown): string {
   if (typeof value !== 'string') throw new Error('Invalid project id')
   const trimmed = value.trim()
-  if (!PROJECT_ID_PATTERN.test(trimmed)) throw new Error(`Invalid project id: ${String(value)}`)
+  if (!isValidProjectId(trimmed)) throw new Error(`Invalid project id: ${String(value)}`)
   return trimmed
 }
 

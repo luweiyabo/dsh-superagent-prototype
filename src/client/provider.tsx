@@ -1,7 +1,7 @@
 /** Shared panel React contexts, state polling, restart detection, and action runner hook. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { caller, usePoll, type ApiMessages, type Call, type HostStateView, type ProjectRow, type SetupView } from './api.ts'
+import { ApiError, caller, usePoll, type ApiMessages, type Call, type HostStateView, type ProjectRow, type SetupView } from './api.ts'
 import type { Route } from './route.ts'
 import STYLES from './client.css?raw'
 import { errorText, setupText, valueLabel, type T } from './text.ts'
@@ -111,9 +111,23 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
   const { data: state, error, reload } = usePoll(async () => {
     const hostState = await call('GET state')
     if (!selectedProjectId || selectedProjectId === 'default') return hostState
-    const projectState = await call('GET projects/:id/state', { id: selectedProjectId })
-    return { ...hostState, ...projectState, projects: hostState.projects } satisfies HostStateView
-  }, [call, selectedProjectId], restarting ? 1000 : interval)
+    const selected = (hostState.projects ?? []).find(project => project.id === selectedProjectId)
+    if (!selected || selected.status === 'archived') {
+      selectProject(undefined)
+      return hostState
+    }
+    try {
+      const projectState = await call('GET projects/:id/state', { id: selectedProjectId })
+      return { ...hostState, ...projectState, projects: hostState.projects } satisfies HostStateView
+    } catch (failure) {
+      // The project may have been archived or deleted between the host state read and the project state read.
+      if (failure instanceof ApiError && (failure.status === 404 || failure.status === 409)) {
+        selectProject(undefined)
+        return hostState
+      }
+      throw failure
+    }
+  }, [call, selectedProjectId, selectProject], restarting ? 1000 : interval)
   if (restarting && !!error !== restarting.down) {
     setRestarting(error ? { down: true } : undefined)
     if (!error) setRestarts(restarts + 1)
@@ -125,8 +139,10 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
   }, [restarting])
   const projects = state?.projects ?? []
   useEffect(() => {
-    // Clear a stale stored project that no longer exists in the registry.
-    if (state && selectedProjectId && !projects.some(project => project.id === selectedProjectId)) selectProject(undefined)
+    // Clear a stale stored project that no longer exists or is archived in the registry.
+    if (state && selectedProjectId && !projects.some(project => project.id === selectedProjectId && project.status !== 'archived')) {
+      selectProject(undefined)
+    }
   }, [state, projects, selectedProjectId, selectProject])
   const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, restart }), [t, call, navigate, back, backLabel,
     openSession, notify, restart])

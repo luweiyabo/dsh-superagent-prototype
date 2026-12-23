@@ -106,11 +106,12 @@ export function ProjectSwitcher() {
   const { t } = usePanel()
   const { projects, selectedProjectId, selectProject } = usePanelData()
   const [open, setOpen] = useState(false)
+  const selectable = projects.filter(project => project.status !== 'archived')
   return <>
-    {projects.length > 0 && <select aria-label={t('projectSelector')} className="dt-select" value={selectedProjectId ?? ''}
+    {selectable.length > 0 && <select aria-label={t('projectSelector')} className="dt-select" value={selectedProjectId ?? ''}
       onChange={event => selectProject(event.target.value || undefined)}>
       <option value="">{t('projectSelector')}</option>
-      {projects.map(project => <option key={project.id} value={project.id}>{project.name} · {project.status}</option>)}
+      {selectable.map(project => <option key={project.id} value={project.id}>{project.name} · {project.status}</option>)}
     </select>}
     <Button variant="ghost" size="sm" onClick={() => setOpen(true)}>{t('projects')}</Button>
     <Modal className="dt-projects-modal" open={open} onClose={() => setOpen(false)} title={t('projects')}

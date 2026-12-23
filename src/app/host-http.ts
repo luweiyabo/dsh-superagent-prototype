@@ -10,9 +10,7 @@ import { BindingConflictError } from './entry-bindings.ts'
 import { OpsService } from './ops.ts'
 import { redactValue } from './security.ts'
 import type { Health } from '../sources/host.ts'
-import type { ProjectPatch, ProjectRecord } from './projects.ts'
-
-const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/
+import { isValidProjectId, type ProjectPatch, type ProjectRecord } from './projects.ts'
 
 const ProjectCreateBodySchema = z.object({
   name: z.string().trim().min(1).max(200),
@@ -58,10 +56,10 @@ const ProjectQuotaBodySchema = z.object({
 const REDACT_PROJECT_ROUTES = new Set(['GET overview', 'GET sources', 'GET settings', 'GET security', 'GET ops'])
 
 function validateProjectId(id: string): void {
-  if (typeof id !== 'string' || !PROJECT_ID_PATTERN.test(id)) throw new RouteError(400, `Invalid project id: ${String(id)}`)
+  if (!isValidProjectId(id)) throw new RouteError(400, `Invalid project id: ${String(id)}`)
 }
 
-/** Maps registry, lookup and binding errors into client-facing 400/404/409 responses. */
+/** Maps known registry, lookup and binding errors into client-facing 400/404/409 responses; unexpected errors stay 500s. */
 function mapProjectError(error: unknown): unknown {
   if (error instanceof RouteError) return error
   if (error instanceof BindingConflictError) return new RouteError(409, error.message)
@@ -71,7 +69,10 @@ function mapProjectError(error: unknown): unknown {
   if (/project is archived|archived project must|only paused or archived|is not archived|cannot restore|conflict|overlaps|already bound|already exists/i.test(message)) {
     return new RouteError(409, message)
   }
-  return new RouteError(400, message)
+  if (/^(Invalid project id|Invalid project record|Project .* has .*|Project name must not be empty|rootPath (?:is required|does not exist|is not a directory)|(?:maxWorkers|weight) must be a positive integer|repository must be owner\/name|Unknown project action|Invalid entry binding|Invalid binding kind|Invalid .* binding key|bindings must be an array)/i.test(message)) {
+    return new RouteError(400, message)
+  }
+  return error
 }
 
 function normalizeThrown(error: unknown): unknown {
@@ -153,12 +154,12 @@ type HostRouteTable = { [K in keyof HostApi]: (input: RouteInput<K>) => HostApiR
 function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
   return {
     'GET state': () => hostStateView(host),
-    'GET projects': () => ({ items: host.registry.list() }),
+    'GET projects': () => redactValue({ items: host.registry.list() }),
     'POST projects': async ({ body }) => {
       const input = ProjectCreateBodySchema.parse(await body())
-      return registry(() => host.registry.create(input))
+      return redactValue(registry(() => host.registry.create(input)))
     },
-    'GET projects/:id': ({ params }) => requireProject(host, params.id),
+    'GET projects/:id': ({ params }) => redactValue(requireProject(host, params.id)),
     'PATCH projects/:id': async ({ params, body }) => {
       const id = params.id
       validateProjectId(id)
@@ -179,7 +180,7 @@ function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
       if (hadCell && updated.repository !== current.repository) {
         await registryAsync(() => host.reloadCell(id))
       }
-      return updated
+      return redactValue(updated)
     },
     'DELETE projects/:id': async ({ params }) => {
       const id = params.id
@@ -189,7 +190,7 @@ function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
       if (record.status === 'active') throw new RouteError(409, 'Only paused or archived projects can be removed')
       await registryAsync(() => host.projectAction(id, 'archive'))
       registry(() => host.registry.remove(id))
-      return { removed: record }
+      return redactValue({ removed: record })
     },
     'POST projects/:id/action': async ({ params, body }) => {
       const id = params.id
@@ -197,7 +198,7 @@ function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
       const request = ProjectActionBodySchema.parse(await body())
       if (!host.registry.get(id)) throw new RouteError(404, `Unknown project: ${id}`)
       const project = await registryAsync(() => host.projectAction(id, request.action))
-      return { project }
+      return redactValue({ project })
     },
     'GET metrics/quota': () => host.hostConfig.get(),
     'PUT metrics/quota': async ({ body }) => {
@@ -243,7 +244,7 @@ function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
         ...(record.maxWorkers !== undefined ? { maxWorkers: record.maxWorkers } : {}),
         ...(record.weight !== undefined ? { weight: record.weight } : {}),
       }
-      return view
+      return redactValue(view)
     },
   }
 }

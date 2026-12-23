@@ -56,7 +56,12 @@ interface ProjectRegistryFile {
   projects: ProjectRecord[]
 }
 
-const ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/
+/** Strict project id pattern shared by the registry, bindings, cells and HTTP routes. */
+export const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/
+/** Whether a value is a syntactically valid project id. */
+export function isValidProjectId(value: unknown): value is string {
+  return typeof value === 'string' && PROJECT_ID_PATTERN.test(value)
+}
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const clone = <T>(value: T): T => structuredClone(value)
 
@@ -77,7 +82,7 @@ function validTimestamp(value: unknown): value is string {
 }
 
 function validateProjectId(id: string): void {
-  if (!ID_PATTERN.test(id)) throw new Error(`Invalid project id: ${id}`)
+  if (!isValidProjectId(id)) throw new Error(`Invalid project id: ${id}`)
 }
 
 function validateName(value: unknown): string {

@@ -154,7 +154,10 @@ it('redacts secrets in project errors, health, and audit responses', async () =>
   expect(JSON.stringify(missing.body)).not.toContain(secret)
   expect(JSON.stringify(missing.body)).toContain('[REDACTED]')
 
-  const created = await host.api('POST', 'projects', { name: 'Audit', rootPath: host.dir('audit') })
+  const created = await host.api('POST', 'projects', { name: 'Audit', rootPath: host.dir('audit'), metadata: { token: secret } })
+  expect(JSON.stringify(created.body)).not.toContain(secret)
+  expect(JSON.stringify(created.body)).toContain('[REDACTED]')
+  expect(JSON.stringify((await host.api('GET', 'projects')).body)).not.toContain(secret)
   const id = (created.body as { id: string }).id
   expect((await host.api('GET', `projects/${id}/state`)).status).toBe(200)
   const cell = host.host.cell(id)!
@@ -184,6 +187,16 @@ it('rejects repository writes in project settings when the registry owns the rep
   expect(saved.status).toBe(400)
   expect(saved.body).toMatchObject({ code: 'repositoryReadOnly', values: { repository: 'acme/one' } })
   expect(host.registry.get(id)?.repository).toBe('acme/one')
+})
+
+it('keeps unexpected registry failures as 500 responses', async () => {
+  h = await startHostRuntime()
+  const host = h
+  const created = await host.api('POST', 'projects', { name: 'Boom', rootPath: host.dir('boom') })
+  const id = (created.body as { id: string }).id
+  vi.spyOn(host.registry, 'update').mockImplementationOnce(() => { throw new Error('unexpected disk failure') })
+  expect(await host.api('PATCH', `projects/${id}`, { name: 'Boom 2' })).toEqual({ status: 500,
+    body: { error: 'unexpected disk failure' } })
 })
 
 it('updates host quota with scheduler refresh and keeps project quota updates project-scoped', async () => {

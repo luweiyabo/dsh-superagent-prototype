@@ -120,6 +120,19 @@ it('polls one request at a time, keeps the data while new dependencies load, and
   vi.useRealTimers()
 })
 
+it('keeps host routes unprefixed for a selected project while scoping project routes', async () => {
+  const urls: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => { urls.push(String(url)); return Response.json({}) }))
+  const messages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
+    requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: () => 'user' }
+  const call = caller(() => messages, () => 'alpha')
+  await call('GET ops')
+  await call('GET overview')
+  await call('GET projects/:id/state', { id: 'alpha' })
+  expect(urls).toEqual(['/orchestrator/api/ops', '/orchestrator/api/projects/alpha/overview',
+    '/orchestrator/api/projects/alpha/state'])
+})
+
 it('tells a dsh-superagent that does not answer from a record it does not have, and words each failure by what failed', async () => {
   const messages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
     requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: ({ code }: { code: string }) => `user ${code}` }

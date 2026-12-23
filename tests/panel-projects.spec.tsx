@@ -19,6 +19,7 @@ type Project = { id: string; name: string; rootPath: string; status: 'active' | 
 const at = '2026-12-23T00:00:00Z'
 let projects: Project[] = []
 let requests: { path: string; method: string; body?: unknown }[] = []
+let failProjectState: number | undefined
 let root: Root | undefined
 let container: HTMLElement | undefined
 const settle = async () => {
@@ -31,9 +32,10 @@ const projectState = (id: string) => ({ ...state(), masterId: `${id}-master` })
 const overview = () => ({ problems: [], person: [], executor: { running: 0, queued: 0, maxWorkers: 3, idle: 0 },
   flow: { received: 0, filtered: 0, triggers: 0, judged: 0, accepted: 0, evaluating: 0, dropped: 0 }, policyVersion: 'v' })
 
-function serve() {
-  projects = [{ id: 'alpha', name: 'Alpha', rootPath: '/srv/alpha', status: 'active', createdAt: at, updatedAt: at }]
+function serve(initial: Project[] = [{ id: 'alpha', name: 'Alpha', rootPath: '/srv/alpha', status: 'active', createdAt: at, updatedAt: at }]) {
+  projects = initial.map(project => ({ ...project }))
   requests = []
+  failProjectState = undefined
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
     const address = new URL(url, 'http://127.0.0.1:3082')
     const path = address.pathname.replace('/orchestrator/api/', '')
@@ -43,7 +45,13 @@ function serve() {
     if (method === 'GET' && path === 'state') return Response.json(state())
     if (method === 'GET' && path === 'overview') return Response.json(overview())
     const projectStateMatch = /^projects\/([^/]+)\/state$/.exec(path)
-    if (method === 'GET' && projectStateMatch) return Response.json(projectState(projectStateMatch[1]!))
+    if (method === 'GET' && projectStateMatch) {
+      if (failProjectState) return Response.json({ error: 'Project state conflict' }, { status: failProjectState })
+      const project = projects.find(item => item.id === projectStateMatch[1])
+      if (!project) return Response.json({ error: `Unknown project: ${projectStateMatch[1]}` }, { status: 404 })
+      if (project.status === 'archived') return Response.json({ error: `Project is archived: ${project.id}` }, { status: 409 })
+      return Response.json(projectState(project.id))
+    }
     const projectOverview = /^projects\/([^/]+)\/overview$/.exec(path)
     if (method === 'GET' && projectOverview) return Response.json(overview())
     if (method === 'POST' && path === 'projects') {
@@ -56,7 +64,8 @@ function serve() {
     const action = /^projects\/([^/]+)\/action$/.exec(path)
     if (method === 'POST' && action) {
       const id = action[1]!
-      const status = (body as { action: 'pause' | 'resume' | 'archive' | 'restore' }).action === 'pause' ? 'paused' : 'active'
+      const kind = (body as { action: 'pause' | 'resume' | 'archive' | 'restore' }).action
+      const status = kind === 'pause' ? 'paused' : kind === 'archive' ? 'archived' : kind === 'restore' ? 'paused' : 'active'
       const project = projects.find(item => item.id === id)!
       project.status = status
       return Response.json({ project })
@@ -133,4 +142,61 @@ it('lists projects, switches the selected project scope, creates a project, and 
   expect(requests.some(request => request.method === 'DELETE' && request.path === 'projects/beta')).toBe(true)
   expect([...document.querySelectorAll<HTMLSelectElement>(`select[aria-label="${zh.projectSelector}"]`)[0]!.options].map(option => option.value))
     .not.toContain('beta')
+})
+
+it('recovers to host state when the selected project is archived or deleted and hides archived selector options', async () => {
+  serve([
+    { id: 'alpha', name: 'Alpha', rootPath: '/srv/alpha', status: 'active', createdAt: at, updatedAt: at },
+    { id: 'beta', name: 'Beta', rootPath: '/srv/beta', status: 'active', createdAt: at, updatedAt: at },
+  ])
+  await render()
+  await settle()
+  const selector = () => document.querySelector<HTMLSelectElement>(`select[aria-label="${zh.projectSelector}"]`)
+  await setValue(selector()!, 'alpha')
+  expect(requests.some(request => request.method === 'GET' && request.path === 'projects/alpha/state')).toBe(true)
+  await act(async () => { button(zh.projects).click() })
+  await settle()
+
+  await act(async () => { [...row('Alpha').querySelectorAll('button')].find(item => item.textContent === zh.projectArchive)!.click() })
+  await settle()
+  expect(requests.find(request => request.method === 'POST' && request.path === 'projects/alpha/action'))
+    .toMatchObject({ body: { action: 'archive' } })
+  // Archiving the selected project falls back to host state, clears selection, and hides it from the selector.
+  expect(selector()!.value).toBe('')
+  expect([...selector()!.options].map(option => option.value)).not.toContain('alpha')
+  expect(document.querySelector('p.dt-error')).toBeNull()
+  expect(row('Alpha').textContent).toContain('archived')
+  const selectAlpha = [...row('Alpha').querySelectorAll('button')]
+    .find(item => item.textContent === zh.projectSelect || item.textContent === zh.operationsActive)! as HTMLButtonElement
+  expect(selectAlpha.disabled).toBe(true)
+
+  // Deleting the selected paused project also recovers to host state without a stuck error.
+  await setValue(selector()!, 'beta')
+  expect(requests.some(request => request.method === 'GET' && request.path === 'projects/beta/state')).toBe(true)
+  await act(async () => { [...row('Beta').querySelectorAll('button')].find(item => item.textContent === zh.projectPause)!.click() })
+  await settle()
+  expect(row('Beta').textContent).toContain('paused')
+  await act(async () => { [...row('Beta').querySelectorAll('button')].find(item => item.textContent === zh.projectDelete)!.click() })
+  await settle()
+  expect(requests.some(request => request.method === 'DELETE' && request.path === 'projects/beta')).toBe(true)
+  expect(selector()).toBeNull()
+  expect(document.querySelector('p.dt-error')).toBeNull()
+  expect(row('Alpha').textContent).toContain('archived')
+})
+
+it('falls back to host state when a selected project state read returns 404 or 409', async () => {
+  serve()
+  await render()
+  await settle()
+  const selector = () => document.querySelector<HTMLSelectElement>(`select[aria-label="${zh.projectSelector}"]`)!
+  failProjectState = 409
+  await setValue(selector(), 'alpha')
+  expect(requests.some(request => request.method === 'GET' && request.path === 'projects/alpha/state')).toBe(true)
+  expect(selector().value).toBe('')
+  expect([...selector().options].map(option => option.value)).toContain('alpha')
+  expect(document.querySelector('p.dt-error')).toBeNull()
+  failProjectState = 404
+  await setValue(selector(), 'alpha')
+  expect(selector().value).toBe('')
+  expect(document.querySelector('p.dt-error')).toBeNull()
 })

@@ -43,7 +43,7 @@ import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { BindingConflictError } from './entry-bindings.ts'
 import { ProjectSetup, type ProjectSetupResult } from './project-setup.ts'
-import type { ProjectRecord } from './projects.ts'
+import { isValidProjectId, type ProjectRecord } from './projects.ts'
 import type { WorkerScheduler } from './worker-scheduler.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
@@ -72,7 +72,6 @@ import { createManualKind, manualTrigger, MANUAL_SOURCE } from '../sources/manua
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 const CONTEXT_BUDGET_TOKENS = 16000
-const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/
 
 /** Options that turn a `Runtime` into one project's isolated cell inside a shared host. */
 export interface ProjectCellOptions {
@@ -293,7 +292,7 @@ export class Runtime implements SourceHost {
     let workspaces: WorkspaceManager
     let machine: Machine
     if (cellOptions) {
-      if (!PROJECT_ID_PATTERN.test(this.project.id)) throw new Error(`Invalid project id: ${this.project.id}`)
+      if (!isValidProjectId(this.project.id)) throw new Error(`Invalid project id: ${this.project.id}`)
       hostStateDir = resolve(cellOptions.hostStateDir)
       machine = { ...inputMachine, stateDir: join(hostStateDir, 'projects', this.project.id) }
       this.machine = machine
