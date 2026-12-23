@@ -27,7 +27,7 @@ export interface OutboxHost {
 /**
  * Persists outbound channel messages as receipts and delivers them sequentially through `Effects` and `SourceRegistry`.
  * Implements the core `Outbox` port for `Engine` and source contexts, ensuring per-conversation ordering for each ticket until an earlier message fails repeatedly.
- * Messages wait while processing is paused or their source is unavailable, and settle as dropped when the target conversation is ignored or gone.
+ * Messages wait while processing is paused or their source is unavailable or holds them, and settle as dropped when the target conversation is ignored or gone.
  */
 export class Outbox implements OutboxPort {
   constructor(private readonly host: OutboxHost) {
@@ -76,6 +76,7 @@ export class Outbox implements OutboxPort {
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
     const result = await sources.send(receipt, commands)
     if (result === 'waiting') throw new Later('The Source is not installed')
+    if (result === 'held') throw new Later('The message is held until its conversation is available')
     store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
   }
 }

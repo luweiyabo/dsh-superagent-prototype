@@ -40,3 +40,18 @@ it('keeps a message for a Source that is not installed waiting, and sends it onc
   await at(5000)
   expect([h.runtime.outbox.status('waiting'), sent.map(message => message.id)]).toEqual(['sent', ['waiting']])
 })
+
+it('keeps a message for a Source that holds it pending, and sends it once the Source releases it', async () => {
+  let result: 'held' | 'sent' = 'held'
+  const sent: OutboundMessage[] = []
+  const holder: SourceKind<Record<string, never>> = { kind: 'holder', title: { zh: '暂存', en: 'Holder' }, description: { zh: '', en: '' }, health: [],
+    schema: z.object({}).strict(), fields: [],
+    channel: { send: async (_host, message) => { sent.push(message); return result }, link: () => ({ url: '', label: { zh: '暂存', en: 'Holder' } }) } }
+  h.runtime.sources.register(holder)
+  h.runtime.outbox.send({ id: 'held', channel: { source: 'holder', thread: 'holder:1', address: {} }, text: 'Held', kind: 'reply' })
+  await h.runtime.sendReplies()
+  expect([h.runtime.outbox.status('held'), sent.map(message => message.id)]).toEqual(['pending', ['held']])
+  result = 'sent'
+  await at(5000)
+  expect([h.runtime.outbox.status('held'), sent.map(message => message.id)]).toEqual(['sent', ['held', 'held']])
+})
