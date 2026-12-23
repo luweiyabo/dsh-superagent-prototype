@@ -104,6 +104,9 @@ export class HostRuntime extends Service implements SourceHost {
     return this.hostConfigStore
   }
 
+  /** Host-level machine configuration shared by project cells, before any project state directory is applied. */
+  get hostMachine(): Machine { return this.machine }
+
   /** Setup problem of the loaded legacy/default cell, if any. */
   get setupProblem(): SetupProblem | undefined { return this.cells.get('default')?.setupProblem }
   /** Feishu setup problem of the loaded legacy/default cell, if any. */

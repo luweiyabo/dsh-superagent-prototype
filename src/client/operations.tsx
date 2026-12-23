@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type { ApiResponse } from './api.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
-import { usePanel } from './provider.tsx'
+import { usePanel, usePanelData } from './provider.tsx'
 import { errorText } from './text.ts'
 import { Hint, Section } from './widgets.tsx'
 
@@ -48,6 +48,74 @@ export function TranscriptButton({ sessionId, label, variant = 'ghost' }: { sess
     <Modal open={open} onClose={() => setOpen(false)} title={`${t('operationsTranscript')} · ${sessionId}`} closeLabel={t('close')}
       footer={<Button variant="primary" onClick={() => setOpen(false)}>{t('close')}</Button>}>
       {!view ? <Hint>{t('loading')}</Hint> : <Json value={view} />}
+    </Modal>
+  </>
+}
+
+function ProjectsPanel() {
+  const { t, call, notify } = usePanel()
+  const { projects, selectedProjectId, selectProject, reload } = usePanelData()
+  const [name, setName] = useState('')
+  const [rootPath, setRootPath] = useState('')
+  const [busy, setBusy] = useState(false)
+  const run = async (work: () => Promise<unknown>) => {
+    if (busy) return
+    setBusy(true)
+    try { await work(); await reload() }
+    catch (error) { notify(errorText(error)) }
+    finally { setBusy(false) }
+  }
+  const create = () => run(async () => {
+    await call('POST projects', { body: { name: name.trim(), rootPath: rootPath.trim() } })
+    setName(''); setRootPath('')
+  })
+  const action = (id: string, kind: 'pause' | 'resume' | 'archive' | 'restore') =>
+    run(() => call('POST projects/:id/action', { id, body: { action: kind } }))
+  const remove = (id: string) => run(() => call('DELETE projects/:id', { id }))
+  return <>
+    <Row>
+      <Input aria-label={t('projectName')} value={name} onChange={event => setName(event.target.value)} placeholder={t('projectName')} />
+      <Input aria-label={t('projectRootPath')} value={rootPath} onChange={event => setRootPath(event.target.value)}
+        placeholder={t('projectRootPath')} />
+      <Button variant="outline" size="sm" disabled={busy || !name.trim() || !rootPath.trim()}
+        onClick={() => { void create() }}>{t('projectCreate')}</Button>
+    </Row>
+    <ul className="dt-list">{projects.map(project => <li key={project.id} className="dt-row"><div className="dt-row-main">
+      <div className="dt-row-title">{project.name} · {project.id} · {project.status}</div>
+      <div className="dt-row-meta">{[project.rootPath, project.repository].filter(Boolean).join(' · ')}</div>
+      <Row>
+        <Button variant="outline" size="sm" disabled={project.status === 'archived'}
+          onClick={() => selectProject(project.id)}>{project.id === selectedProjectId ? t('operationsActive') : t('projectSelect')}</Button>
+        {project.status === 'active' && <Button variant="ghost" size="sm" disabled={busy}
+          onClick={() => { void action(project.id, 'pause') }}>{t('projectPause')}</Button>}
+        {project.status === 'paused' && <Button variant="ghost" size="sm" disabled={busy}
+          onClick={() => { void action(project.id, 'resume') }}>{t('projectResume')}</Button>}
+        {project.status !== 'archived' && <Button variant="ghost" size="sm" disabled={busy}
+          onClick={() => { void action(project.id, 'archive') }}>{t('projectArchive')}</Button>}
+        {project.status === 'archived' && <Button variant="ghost" size="sm" disabled={busy}
+          onClick={() => { void action(project.id, 'restore') }}>{t('projectRestore')}</Button>}
+        {project.status !== 'active' && <Button variant="ghost" size="sm" disabled={busy}
+          onClick={() => { void remove(project.id) }}>{t('projectDelete')}</Button>}
+      </Row>
+    </div></li>)}</ul>
+  </>
+}
+
+/** Header project selector and modal listing host projects with create and lifecycle actions. */
+export function ProjectSwitcher() {
+  const { t } = usePanel()
+  const { projects, selectedProjectId, selectProject } = usePanelData()
+  const [open, setOpen] = useState(false)
+  return <>
+    {projects.length > 0 && <select aria-label={t('projectSelector')} className="dt-select" value={selectedProjectId ?? ''}
+      onChange={event => selectProject(event.target.value || undefined)}>
+      <option value="">{t('projectSelector')}</option>
+      {projects.map(project => <option key={project.id} value={project.id}>{project.name} · {project.status}</option>)}
+    </select>}
+    <Button variant="ghost" size="sm" onClick={() => setOpen(true)}>{t('projects')}</Button>
+    <Modal className="dt-projects-modal" open={open} onClose={() => setOpen(false)} title={t('projects')}
+      description={t('projectsHint')} closeLabel={t('close')} footer={<Button variant="primary" onClick={() => setOpen(false)}>{t('close')}</Button>}>
+      <ProjectsPanel />
     </Modal>
   </>
 }

@@ -10,6 +10,7 @@ import { vi, type Mock } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { HostRuntime } from '../../src/app/host.ts'
+import { registerHostHttp } from '../../src/app/host-http.ts'
 import { Runtime } from '../../src/app/runtime.ts'
 import { Store } from '../../src/app/store.ts'
 import { SettingsSchema } from '../../src/policy.ts'
@@ -501,15 +502,18 @@ export async function startHostRuntime(options: {
   const restarts = vi.fn<() => void>()
   const host = new HostRuntime(ctx, testMachine({ stateDir: directory }), restarts)
   await host.ready
+  const disposeHttp = registerHostHttp(ctx, host)
   const registry = host.registry
   // Capture the host PATH after host environment installation so cells can be checked against it.
   const originalPath = process.env.PATH ?? ''
   const dir = (name: string): string => { const path = join(directory, name); mkdirSync(path, { recursive: true }); return path }
-  const api = async (method: string, path: string, json?: unknown) => {
+  const api = async (method: string, path: string, json?: unknown, headers: Record<string, string | undefined> = {}) => {
     if (!http) throw new Error('HostRuntime registered no HTTP route handler')
     let status = 0, text = ''
     const chunks = json === undefined ? [] : [Buffer.from(JSON.stringify(json))]
-    const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
+    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers })
+      .filter(([, value]) => value !== undefined))
+    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
@@ -535,6 +539,7 @@ export async function startHostRuntime(options: {
   }
   const stop = async () => {
     try { await host.stop() } finally {
+      disposeHttp()
       vi.restoreAllMocks()
       rmSync(directory, { recursive: true, force: true })
     }

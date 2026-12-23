@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { HostRuntime } from './app/host.ts'
+import { registerHostHttp } from './app/host-http.ts'
 import { hideInternalPresets, type PresetRegistryLike } from './app/presets.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 
@@ -26,7 +27,10 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
     ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
   const host = new HostRuntime(ctx, machine, restart)
-  ctx.effect(() => async () => { await host.stop() })
+  ctx.effect(() => {
+    const disposeHttp = registerHostHttp(ctx, host)
+    return async () => { disposeHttp(); await host.stop() }
+  })
   await host.ready
   ctx.logger.info(host.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${host.setupProblem?.detail ?? ''}`)
 }

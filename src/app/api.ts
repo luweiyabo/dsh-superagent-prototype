@@ -20,6 +20,8 @@ import type { BackupRecord, DiagnosticCheck, OpsDiagnostics, RestoreResult, Upgr
 import type { CleanupConfig, CleanupPlan, CleanupReport, ResolvedCleanupConfig } from './cleanup.ts'
 import type { OpenSessionResult, SessionSummary, TranscriptView } from './session-view.ts'
 import type { OutboundMessage, ReceiveResult } from '../core/index.ts'
+import type { HostConfig } from './host-config.ts'
+import type { ProjectCreateInput, ProjectPatch, ProjectRecord } from './projects.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -29,7 +31,7 @@ interface Paged { offset?: number; limit?: number }
 /** Whether a context update was already injected into the main Session or is still pending delivery. */
 type Delivery = 'injected' | 'pending'
 
-export interface Api {
+export interface ProjectApi {
   'GET state': { response: StateView }
   'GET overview': { response: OverviewView }
   'GET search': { query: { q: string }; response: SearchView }
@@ -102,9 +104,40 @@ export interface Api {
   'PUT manual/config': { body: { actorId: string; allowActor?: boolean }; response: { actorId: string; allowed: boolean } }
   'GET manual/messages': { response: OutboundMessage[] }
 }
+export type Api = ProjectApi
+/** Host-level state includes the project registry list alongside the legacy default-project fields. */
+export type HostStateView = StateView & { projects: ProjectRecord[] }
+/** Host-wide quota fields accepted by the host quota route. */
+export type HostQuotaPatch = Partial<Pick<HostConfig, 'globalMaxWorkers' | 'budgetPeriod' | 'softLimit'>>
+/** Project-scoped quota fields; `globalMaxWorkers` is host-wide and rejected here. */
+export interface ProjectQuotaRequest {
+  maxWorkers?: number | null
+  weight?: number | null
+  workspaceQuotas?: QuotaConfig['workspaceQuotas']
+  budgetPeriod?: QuotaConfig['budgetPeriod']
+  softLimit?: boolean
+}
+export type ProjectQuotaView = QuotaConfig & { maxWorkers?: number; weight?: number }
+/** Host-level route map: project registry CRUD, lifecycle actions, host quota, host ops, and project state/quota helpers. */
+export interface HostApi {
+  'GET state': { response: HostStateView }
+  'GET projects': { response: { items: ProjectRecord[] } }
+  'POST projects': { body: ProjectCreateInput; response: ProjectRecord }
+  'GET projects/:id': { response: ProjectRecord }
+  'PATCH projects/:id': { body: ProjectPatch; response: ProjectRecord }
+  'DELETE projects/:id': { response: { removed: ProjectRecord } }
+  'POST projects/:id/action': { body: { action: 'pause' | 'resume' | 'archive' | 'restore' }; response: { project: ProjectRecord } }
+  'GET metrics/quota': { response: HostConfig }
+  'PUT metrics/quota': { body: HostQuotaPatch; response: HostConfig }
+  'GET ops': { response: OpsDiagnostics }
+  'GET projects/:id/state': { response: StateView }
+  'PUT projects/:id/metrics/quota': { body: ProjectQuotaRequest; response: ProjectQuotaView }
+}
 type Path<K> = K extends `${string} ${infer P}` ? P : never
 type Params<P> = P extends `${string}:${infer Name}/${infer Rest}` ? Record<Name, string> & Params<Rest>
   : P extends `${string}:${infer Name}` ? Record<Name, string> : unknown
-export type RouteParams<K extends keyof Api> = Params<Path<K>>
+export type RouteParams<K extends string> = Params<Path<K>>
 export type ApiRequest<K extends keyof Api> = RouteParams<K> & Omit<Api[K], 'response'>
 export type ApiResponse<K extends keyof Api> = Api[K]['response']
+export type HostApiRequest<K extends keyof HostApi> = RouteParams<K> & Omit<HostApi[K], 'response'>
+export type HostApiResponse<K extends keyof HostApi> = HostApi[K]['response']

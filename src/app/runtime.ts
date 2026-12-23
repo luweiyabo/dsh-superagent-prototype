@@ -798,7 +798,8 @@ export class Runtime implements SourceHost {
     if (configured) this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
     else this.runtimeHealth.set({ state: 'paused', detail: this.setup.problem?.detail ?? 'Waiting for the deployment check', at: now() })
   }
-  private httpHost(): HttpHost {
+  /** Returns the management HTTP host surface backed by this runtime's services and current state. */
+  httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,

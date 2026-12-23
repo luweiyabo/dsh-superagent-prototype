@@ -1,6 +1,6 @@
 /** Same-origin client and polling hook for the orchestrator management API. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Api, ApiRequest, ApiResponse } from '../app/api.ts'
+import type { Api, ApiRequest, ApiResponse, HostApi, HostApiRequest, HostApiResponse } from '../app/api.ts'
 import { USER_ERRORS, type UserErrorCode } from '../core/errors.ts'
 import type { TicketStage } from '../core/stage.ts'
 import type { SetupProblem } from '../setup.ts'
@@ -102,22 +102,39 @@ export type DecisionFilter = typeof DECISION_FILTERS[number]
 export const DECISION_KINDS: Readonly<Record<DecisionFilter, string>> = { work: 'accept,reopen', stop: 'stop', ignore: 'ignore',
   unavailable: 'unavailable', all: '' }
 
-export type Call = <K extends keyof Api>(route: K, ...request: {} extends ApiRequest<K> ? [request?: ApiRequest<K>] : [request: ApiRequest<K>])
-  => Promise<ApiResponse<K>>
-/** Build a typed route caller that resolves localized error messages on each request. */
-export function caller(messages: () => ApiMessages): Call {
-  return (route, ...[request]) => {
-    const [method, pattern] = route.split(' ') as [string, string]
-    const values = (request ?? {}) as Record<string, unknown> & { query?: Record<string, unknown>; body?: unknown }
-    const path = pattern.replace(/:(\w+)/g, (_match, name: string) => encodeURIComponent(String(values[name])))
+/** Host-level routes are never prefixed by the selected project; project routes are scoped under `projects/:id/`. */
+const HOST_ROUTE_KEYS = new Set<string>([
+  'GET state', 'GET projects', 'POST projects', 'GET projects/:id', 'PATCH projects/:id', 'DELETE projects/:id',
+  'POST projects/:id/action', 'GET metrics/quota', 'PUT metrics/quota', 'GET projects/:id/state',
+  'PUT projects/:id/metrics/quota',
+])
+export type Call = {
+  <K extends keyof HostApi>(route: K, ...request: {} extends HostApiRequest<K> ? [request?: HostApiRequest<K>]
+    : [request: HostApiRequest<K>]): Promise<HostApiResponse<K>>
+  <K extends keyof Api>(route: K, ...request: {} extends ApiRequest<K> ? [request?: ApiRequest<K>] : [request: ApiRequest<K>])
+    : Promise<ApiResponse<K>>
+}
+/** Build a typed route caller that resolves localized errors and prefixes project routes when a project is selected. */
+export function caller(messages: () => ApiMessages, projectId?: () => string | undefined): Call {
+  const call = (route: keyof Api | keyof HostApi, ...request: unknown[]) => {
+    const key = route as string
+    const [method, pattern] = key.split(' ') as [string, string]
+    const selected = projectId?.()
+    const scoped = selected && selected !== 'default' && !HOST_ROUTE_KEYS.has(key) && !pattern.startsWith('projects/')
+      ? `projects/${encodeURIComponent(selected)}/${pattern}` : pattern
+    const values = (request[0] ?? {}) as Record<string, unknown> & { query?: Record<string, unknown>; body?: unknown }
+    const path = scoped.replace(/:(\w+)/g, (_match, name: string) => encodeURIComponent(String(values[name])))
     const query = Object.entries(values.query ?? {}).filter(([, value]) => value !== undefined && value !== '')
       .map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join('&')
     return api(messages(), query ? `${path}?${query}` : path, method, values.body)
   }
+  return call as Call
 }
 
 export type { ApiResponse } from '../app/api.ts'
 export type StateView = ApiResponse<'GET state'>
+export type HostStateView = HostApiResponse<'GET state'>
+export type ProjectRow = HostApiResponse<'GET projects'>['items'][number]
 export type SetupView = StateView['setup']
 export type SettingsView = ApiResponse<'GET settings'>
 export type Settings = { [B in keyof SettingsView['blocks']]: SettingsView['blocks'][B]['value'] }
