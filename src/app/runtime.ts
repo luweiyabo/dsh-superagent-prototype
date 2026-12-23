@@ -23,7 +23,7 @@ import type { Deployment, FeishuBot, Machine, Probe } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage } from '../executor/dsh.ts'
-import { isManagedSession, masterSessionId, projectOfSession, ticketOfSession, workerSessionId } from './session-ids.ts'
+import { masterSessionId, projectOfSession } from './session-ids.ts'
 import { ticketCard, triggerCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -107,7 +107,7 @@ export interface ProjectCellOptions {
     dshSessions?: {
       claimRequest(sessionId: string): Promise<{ messageId: string; text: string } | undefined>
       checkLease(sessionId: string): void
-      runWithLease<T>(sessionId: string, work: () => T | Promise<T>): Promise<T>
+      runWithLease<T>(sessionId: string, work: () => T | Promise<T>, signal?: AbortSignal): Promise<T>
       ensureBrain(projectId: string): Promise<void>
     }
   }
@@ -355,9 +355,9 @@ export class Runtime implements SourceHost {
       // Record provider-reported token usage from managed DSH Sessions only; non-orchestrator user Sessions are ignored.
       const disposeUsage = ctx.on('session/event', (session, event) => {
         if (event.type !== 'assistant/message' || !event.data.usage) return
-        const sessionId = String(session.id), ticketId = ticketOfSession(sessionId, runtime.project.id)
-        const managed = sessionId === runtime.masterId || sessionId === logicalMasterId || isManagedSession(sessionId, runtime.project.id)
-        if (!managed) return
+        const sessionId = String(session.id)
+        if (!runtime.sessions.isManagedSession(sessionId)) return
+        const ticketId = runtime.sessions.ticketForSession(sessionId)
         try {
           metrics.recordUsage({ sessionId, ...(ticketId ? { ticketId } : {}), inputTokens: event.data.usage.inputTokens,
             outputTokens: event.data.usage.outputTokens, at: now() })
@@ -384,6 +384,8 @@ export class Runtime implements SourceHost {
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands,
         get masterId() { return runtime.masterId }, projectId: this.project.id,
+        sessionIdForTicket: ticketId => runtime.sessions.sessionIdForTicket(ticketId),
+        resolveSessionId: id => runtime.sessions.resolveSessionId(id),
         context: ctx, promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
         governance: { snapshot: () => runtime.snapshotContext(), session: () => runtime.contextGovernor.session(),
@@ -471,7 +473,7 @@ export class Runtime implements SourceHost {
       const watchdog = this.watchdog = new WatchdogService({ store: store as never,
         requestStatus: ticketId => {
           if (runtime.engine.requestStatus(ticketId)) return true
-          const sessionId = workerSessionId(ticketId, runtime.project.id)
+          const sessionId = runtime.sessions.sessionIdForTicket(ticketId)
           const agent = ctx.agents.get(sessionId as SessionId)
           if (!agent || agent.status !== 'running') return false
           void sessions.prompt(sessionId, `watchdog:${ticketId}:${now()}`, 'Status check from watchdog: report current progress or blocker.', 'steer').catch(() => {})
@@ -524,13 +526,21 @@ export class Runtime implements SourceHost {
         // A project cell keeps local flows alive even with a blocking GitHub capability problem; only registry status gates passes.
         configured: () => cellOptions ? (this.projectStatus?.() ?? this.project.status) === 'active' : setup.configured(),
         closing: () => this.closing(),
-        ...(cellOptions?.host.dshSessions ? { beforePass: () => cellOptions.host.dshSessions!.ensureBrain(runtime.project.id) } : {}) })
+        ...(cellOptions?.host.dshSessions ? { beforePass: () => runtime.closing() || !runtime.needsBrain()
+          ? undefined : cellOptions.host.dshSessions!.ensureBrain(runtime.project.id) } : {}) })
       this.ops = new OpsService({ stateDir: cellOptions ? machine.stateDir : hostStateDir,
         databasePath: join(machine.stateDir, 'orchestrator.sqlite'), store: { db: store.db }, kv: store })
       this.cleanup = new CleanupService({ store: store as never, stateDir: machine.stateDir,
         get executionRoot() { return runtime.executionRoot() } })
       this.sessionView = new SessionViewService({ store: { tickets: store.tickets, get: store.get.bind(store) } as never,
-        ctx: ctx as never, masterId: logicalMasterId, governor, projectId: this.project.id })
+        ctx: ctx as never, masterId: logicalMasterId, governor, projectId: this.project.id,
+        resolver: {
+          resolve: id => runtime.sessions.resolveSessionId(id),
+          sessionIdForTicket: ticketId => runtime.sessions.sessionIdForTicket(ticketId),
+          ticketForSession: id => runtime.sessions.ticketForSession(id),
+          isManaged: id => runtime.sessions.isManagedSession(id),
+          roleOf: id => runtime.sessions.sessionRole(id),
+        } })
       this.githubDiagnostics = new GithubDiagnosticsService({ commands: () => runtime.commands, settings: () => runtime.store.settings(),
         configured: () => runtime.setup.configured(),
         get repository() { return runtime.setup.configured() ? runtime.setup.deployment.repository : undefined } })
@@ -552,7 +562,8 @@ export class Runtime implements SourceHost {
           card: (trigger, disposition) => triggerCard(trigger, disposition),
         },
         checkLease,
-        ...(dshSessions ? { runWithLease: <T>(sessionId: string, work: () => T | Promise<T>) => dshSessions.runWithLease(sessionId, work) } : {}) }
+        ...(dshSessions ? { runWithLease: <T>(sessionId: string, work: () => T | Promise<T>, signal?: AbortSignal) =>
+          dshSessions.runWithLease(sessionId, work, signal) } : {}) }
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -562,6 +573,11 @@ export class Runtime implements SourceHost {
   }
   /** Current physical DSH Session ID of the main Session (the logical Router ID stays stable across epochs). */
   get masterId(): string { return this.contextGovernor ? this.contextGovernor.session().physicalSessionId : this.logicalMasterId }
+  /** Whether the cell has queued work that needs a live brain Session before a pass runs. */
+  private needsBrain(): boolean {
+    return this.effects.hasPending() || this.store.threads.active().length > 0
+      || this.store.tickets.open().some(ticket => ticket.undelivered.length > 0)
+  }
   /** Pending outbound dsh replies currently held because their target DSH Session is unavailable/archived. */
   heldReplies(): { id: string; sessionId: string; thread: string; text: string; kind: string }[] {
     return this.store.receipts.waiting().filter(receipt => receipt.channel.source === 'dsh' && receipt.held !== undefined).map(receipt => ({
@@ -617,6 +633,9 @@ export class Runtime implements SourceHost {
   checkpointContext(reason = 'manual'): ContextCheckpoint { return this.contextGovernor.checkpoint(this.contextSnapshotInput(), reason) }
   /** Rotates the physical main Session while preserving the logical Router identity and restores it from the current snapshot. */
   async rolloverMasterSession(nextPhysicalId?: string): Promise<ContextRollover & { session: ContextSession }> {
+    if (this.cellMode) {
+      throw new Error('Project cell Session rollover is managed by the brain lease handoff; use ensurePrimarySession, ensureFallback or projectSessions.handoff')
+    }
     const before = this.contextGovernor.session()
     const expected = this.project.id === 'default'
       ? `${before.logicalMasterId}-e${before.epoch + 1}`
@@ -743,7 +762,7 @@ export class Runtime implements SourceHost {
   }
   /** Archives an ended ticket's worker Session after executor stop has settled, retrying briefly while it is active. */
   private scheduleWorkerArchive(ticketId: string): void {
-    const sessionId = workerSessionId(ticketId, this.project.id)
+    const sessionId = this.sessions.sessionIdForTicket(ticketId)
     const attempt = async (remaining: number): Promise<void> => {
       const agent = this.ctx.agents.get(sessionId as SessionId)
       if (agent && agent.status !== 'idle' && remaining > 0) {
@@ -763,17 +782,14 @@ export class Runtime implements SourceHost {
     const agents = this.ctx.agents as unknown as { get(id: string): Agent | undefined; list?: () => Agent[]; values?: () => Iterable<Agent> }
     if (agents.list) {
       for (const agent of agents.list()) {
-        if (agent.status !== 'idle' && (String(agent.id) === this.masterId || String(agent.id) === this.logicalMasterId
-          || isManagedSession(String(agent.id), this.project.id))) return true
+        if (agent.status !== 'idle' && this.isManagedRuntimeSession(String(agent.id))) return true
       }
     } else if (agents.values) {
       for (const agent of agents.values()) {
-        if (agent.status !== 'idle' && (String(agent.id) === this.masterId || String(agent.id) === this.logicalMasterId
-          || isManagedSession(String(agent.id), this.project.id))) return true
+        if (agent.status !== 'idle' && this.isManagedRuntimeSession(String(agent.id))) return true
       }
     } else {
-      const known = [this.masterId, this.logicalMasterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id, this.project.id))]
-      for (const id of new Set(known)) {
+      for (const id of this.sessions.knownSessionIds()) {
         const agent = agents.get(id)
         if (agent && agent.status !== 'idle') return true
       }
@@ -783,11 +799,16 @@ export class Runtime implements SourceHost {
     if (this.scheduler && (this.scheduler.active(this.project.id) > 0 || this.scheduler.queued(this.project.id) > 0)) return true
     return false
   }
+  /** Whether an agent belongs to this runtime's master/logical Sessions or persisted managed Session roles. */
+  private isManagedRuntimeSession(sessionId: string): boolean {
+    return sessionId === this.masterId || sessionId === this.logicalMasterId || this.sessions.isManagedSession(sessionId)
+  }
   /** Effective execution directory root for Worker directories and DSH workspace guards. */
   executionRoot(): string { return this.store.settings().executor.directory || join(this.machine.stateDir, 'work') }
   /** Archives/removes DSH Workspace registrations for Worker directories via the DSH API. */
   async cleanupWorkerWorkspaces(dryRun: boolean): Promise<string[]> {
-    const list = await bootstrapGuard(this.ctx as never, this.executionRoot(), { dryRun, projectId: this.project.id })
+    const list = await bootstrapGuard(this.ctx as never, this.executionRoot(), { dryRun, projectId: this.project.id,
+      isWorkerSession: sessionId => this.sessions.sessionRole(sessionId) === 'worker' })
     try { this.security.audit({ action: 'cleanup.workerWorkspaces', outcome: 'ok', detail: { dryRun, ids: list } }) } catch { /* best effort */ }
     return list
   }
@@ -833,7 +854,19 @@ export class Runtime implements SourceHost {
     this.executor.install()
     // Reconcile candidate admission slots left by a crash; pending assessment effects re-admit themselves.
     for (const evalId of this.contextGovernor.pendingCandidates()) this.contextGovernor.releaseCandidate(evalId)
-    await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    if (!this.cellMode) {
+      await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    } else {
+      // Project cells keep their visible primary/fallback Sessions lazy: adopt already-live persisted Sessions only, and
+      // let ensurePrimarySession or ensureBrain create the first physical brain when needed.
+      const state = this.store.get<{ primary?: string; fallback?: string; entries?: string[]; roles?: Record<string, string> }>(KV.dsh.sessions)
+      const live = new Set([state?.primary, state?.fallback, ...(state?.entries ?? []), ...Object.keys(state?.roles ?? {})])
+      for (const id of live) {
+        if (!id) continue
+        const agent = this.ctx.agents.get(id as SessionId)
+        if (agent) await this.sessions.adopt(agent)
+      }
+    }
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
@@ -876,8 +909,9 @@ export class Runtime implements SourceHost {
     const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id, this.project.id))]
-      const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
+      const ids = new Set([this.masterId, ...this.sessions.knownSessionIds(),
+        ...this.store.tickets.list().map(ticket => this.sessions.sessionIdForTicket(ticket.id))])
+      const agents = [...ids].map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.

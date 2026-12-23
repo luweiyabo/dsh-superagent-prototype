@@ -63,6 +63,7 @@ export class Passes {
     return this.pumpAgain ??= this.pumping.then(next, next)
   }
   private async pumpOnce(): Promise<void> {
+    if (this.host.closing()) return
     await this.host.beforePass?.()
     if (this.host.closing()) return
     this.host.effects.kick()

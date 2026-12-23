@@ -7,7 +7,7 @@ import { join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HostConfigStore } from '../src/app/host-config.ts'
-import { ProjectEnvironmentStore } from '../src/app/project-env.ts'
+import { ProjectEnvironmentStore, writeHostDispatcher } from '../src/app/project-env.ts'
 import { migrateLegacyProjects } from '../src/app/project-migration.ts'
 import { ProjectRegistry } from '../src/app/projects.ts'
 import { SecurityService } from '../src/app/security.ts'
@@ -437,6 +437,86 @@ describe('legacy project migration', () => {
     expect(readdirSync(outside)).toEqual(['keep.txt'])
     expect(existsSync(join(state3, '.migration-lock'))).toBe(false)
     unlinkSync(link3)
+  })
+
+  it('skips archived legacy workspaces in environments so active projects can reuse their paths', async () => {
+    const root = tempRoot()
+    const state = join(root, 'state')
+    mkdirSync(state)
+    const archivedRoot = join(root, 'archived-root')
+    mkdirSync(archivedRoot)
+    const archivedWork = join(root, 'archived-work')
+    mkdirSync(archivedWork)
+    const def = createDefaultLegacyStore(state, { operatorId: 'alice' })
+    def.close()
+    mkdirSync(join(state, 'workspaces', 'old'), { recursive: true })
+    const old = new Store(join(state, 'workspaces', 'old', 'orchestrator.sqlite'))
+    try {
+      const current = old.settings()
+      old.saveSettings(SettingsSchema.parse({ ...current, executor: { ...current.executor, directory: archivedWork } }))
+    } finally { old.close() }
+    writeWorkspaces(state, [defaultWorkspace(state), {
+      id: 'old', name: 'Old', status: 'archived', rootPath: archivedRoot,
+      stateDir: join(state, 'workspaces', 'old'), createdAt: NOW, updatedAt: NOW,
+    }])
+
+    const report = await migrateLegacyProjects({ stateDir: state, now: () => NOW })
+    expect(report.migrated).toBe(true)
+    expect(report.projects).toEqual(['default', 'old'])
+    expect(existsSync(join(state, 'projects', 'old', 'env.json'))).toBe(false)
+    expect(existsSync(join(state, 'projects', 'old', 'gitconfig'))).toBe(false)
+    const environments = new ProjectEnvironmentStore({ hostStateDir: state })
+    expect(environments.list().map(entry => entry.projectId)).toEqual(['default'])
+    expect(environments.resolveByCwd(archivedRoot)).toBeUndefined()
+    expect(environments.resolveByCwd(archivedWork)).toBeUndefined()
+    await writeHostDispatcher({ hostStateDir: state })
+    const gitConfig = readFileSync(join(state, 'worker-gitconfig'), 'utf8')
+    expect(gitConfig).not.toContain(archivedRoot)
+    expect(gitConfig).not.toContain(archivedWork)
+
+    const registry = new ProjectRegistry({ stateDir: state })
+    const reused = registry.create({ name: 'Reused Root', rootPath: archivedRoot })
+    await environments.write({
+      projectId: reused.id, rootPath: archivedRoot, executionRoot: archivedWork,
+      gitConfigPath: join(state, 'projects', reused.id, 'gitconfig'), workerBinDir: join(state, 'worker-bin'),
+    })
+    expect(environments.resolveByCwd(archivedWork)?.projectId).toBe(reused.id)
+  })
+
+  it('rolls back a deterministic environment overlap failure so the legacy state can be retried cleanly', async () => {
+    const root = tempRoot()
+    const state = join(root, 'state')
+    mkdirSync(state)
+    const overlapDirectory = join(root, 'shared-work')
+    mkdirSync(overlapDirectory)
+    const def = createDefaultLegacyStore(state, { operatorId: 'alice' })
+    try {
+      const current = def.settings()
+      def.saveSettings(SettingsSchema.parse({ ...current, executor: { ...current.executor, directory: overlapDirectory } }))
+    } finally { def.close() }
+    const alpha = createAlphaLegacyStore(state, { operatorId: 'bob', directory: overlapDirectory })
+    alpha.close()
+    writeWorkspaces(state, [defaultWorkspace(state), alphaWorkspace(state, 'active')])
+
+    await expect(migrateLegacyProjects({ stateDir: state, now: () => NOW })).rejects.toThrow(/overlap/i)
+    expect(existsSync(join(state, '.migration-journal.json'))).toBe(false)
+    expect(existsSync(join(state, 'projects', 'default'))).toBe(false)
+    expect(existsSync(join(state, 'projects', 'alpha'))).toBe(false)
+    expect(existsSync(join(state, 'orchestrator.sqlite'))).toBe(true)
+    expect(existsSync(join(state, 'workspaces', 'alpha', 'orchestrator.sqlite'))).toBe(true)
+
+    const fixedDirectory = join(root, 'alpha-fixed-work')
+    mkdirSync(fixedDirectory)
+    const alphaFix = new Store(join(state, 'workspaces', 'alpha', 'orchestrator.sqlite'))
+    try {
+      const current = alphaFix.settings()
+      alphaFix.saveSettings(SettingsSchema.parse({ ...current, executor: { ...current.executor, directory: fixedDirectory } }))
+    } finally { alphaFix.close() }
+    const report = await migrateLegacyProjects({ stateDir: state, now: () => NOW })
+    expect(report.migrated).toBe(true)
+    expect(report.projects).toEqual(['default', 'alpha'])
+    expect(existsSync(join(state, 'projects', 'alpha', 'env.json'))).toBe(true)
+    expect(existsSync(join(state, 'projects', 'default', 'env.json'))).toBe(true)
   })
 
   it('returns migrated false with empty lists when no legacy state exists', async () => {

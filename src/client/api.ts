@@ -105,7 +105,7 @@ export const DECISION_KINDS: Readonly<Record<DecisionFilter, string>> = { work: 
 /** Host-level routes are never prefixed by the selected project; project routes are scoped under `projects/:id/`. */
 const HOST_ROUTE_KEYS = new Set<string>([
   'GET state', 'GET health', 'GET projects', 'POST projects', 'GET projects/:id', 'PATCH projects/:id', 'DELETE projects/:id',
-  'POST projects/:id/action', 'GET metrics/quota', 'PUT metrics/quota', 'GET metrics/aggregate', 'GET ops', 'GET ops/diagnostics',
+  'POST projects/:id/action', 'GET feishu/defaults', 'PUT feishu/defaults/:botKey', 'GET metrics/quota', 'PUT metrics/quota', 'GET metrics/aggregate', 'GET ops', 'GET ops/diagnostics',
   'POST ops/backup', 'POST ops/backups/:id/verify', 'POST ops/backups/:id/restore',
   'GET projects/:id/state', 'PUT projects/:id/metrics/quota',
 ])

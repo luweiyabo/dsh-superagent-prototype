@@ -125,10 +125,11 @@ it('lists projects, switches the selected project scope, creates a project, and 
   await settle()
   await setValue(input(zh.projectName), 'Beta')
   await setValue(input(zh.projectRootPath), '/srv/beta')
+  await setValue(input(zh.projectRepository), 'acme/beta')
   await act(async () => { button(zh.projectCreate).click() })
   await settle()
   expect(requests.find(request => request.method === 'POST' && request.path === 'projects')?.body)
-    .toEqual({ name: 'Beta', rootPath: '/srv/beta' })
+    .toEqual({ name: 'Beta', rootPath: '/srv/beta', repository: 'acme/beta' })
   expect([...document.querySelectorAll<HTMLSelectElement>(`select[aria-label="${zh.projectSelector}"]`)[0]!.options].map(option => option.value))
     .toContain('beta')
 

@@ -189,6 +189,28 @@ it('rejects repository writes in project settings when the registry owns the rep
   expect(host.registry.get(id)?.repository).toBe('acme/one')
 })
 
+it('exposes and updates Feishu direct-message default projects through the host API', async () => {
+  h = await startHostRuntime()
+  const host = h
+  const alpha = await host.api('POST', 'projects', { name: 'DM Alpha', rootPath: host.dir('dm-alpha') })
+  const beta = await host.api('POST', 'projects', { name: 'DM Beta', rootPath: host.dir('dm-beta') })
+  const alphaId = (alpha.body as { id: string }).id
+  const betaId = (beta.body as { id: string }).id
+  const botKey = 'cli_bot:ou_bot'
+  host.host.entryBindings.claim(alphaId, [{ kind: 'feishu-dm', key: botKey }])
+  const set = await host.api('PUT', `feishu/defaults/${botKey}`, { projectId: alphaId })
+  expect(set.status).toBe(200)
+  expect(set.body).toMatchObject({ botKey, projectId: alphaId, defaults: { [botKey]: alphaId } })
+  expect((await host.api('GET', 'feishu/defaults')).body).toEqual({ defaults: { [botKey]: alphaId } })
+  expect((await host.api('PUT', `feishu/defaults/${botKey}`, { projectId: 'missing' })).status).toBe(400)
+  // A second project enabling DMs needs a default that is one of the DM projects.
+  host.host.entryBindings.claim(betaId, [{ kind: 'feishu-dm', key: botKey }])
+  expect((await host.api('PUT', `feishu/defaults/${botKey}`, { projectId: null })).status).toBe(409)
+  host.host.entryBindings.releaseProject(betaId)
+  expect((await host.api('PUT', `feishu/defaults/${botKey}`, { projectId: null })).body)
+    .toMatchObject({ botKey, projectId: null, defaults: {} })
+})
+
 it('keeps unexpected registry failures as 500 responses', async () => {
   h = await startHostRuntime()
   const host = h

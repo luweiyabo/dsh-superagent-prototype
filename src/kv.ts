@@ -5,6 +5,7 @@
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { BrainLease, StoredProjectSessions, StoredSessionMessages } from './app/dsh-sessions.ts'
+import type { StoredSessionMappings } from './app/session-ids.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 
@@ -32,10 +33,13 @@ export const KV = {
     builtIn: family<string, [base: string]>('prompt-built-in:') },
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
+  /** Project bootstrap: one-time operator identity and DSH allowlist initialization marker. */
+  project: { bootstrap: record<{ operatorId: string; at?: string }>('project:bootstrap') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** DSH project chat: bound Session IDs/roles, the fenced brain lease, and per-Session user-message/turn mappings. */
   dsh: { sessions: record<StoredProjectSessions>('dsh:sessions'), lease: record<BrainLease>('dsh:lease'),
+    ids: record<StoredSessionMappings>('dsh:ids'),
     messages: family<StoredSessionMessages, [session: string]>('dsh:messages:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),

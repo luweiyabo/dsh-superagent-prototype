@@ -12,6 +12,8 @@ import { issueTrigger, type GithubIssue } from '../src/sources/github-trigger.ts
 import { feishuBotKey } from '../src/sources/feishu-router.ts'
 import { startHostRuntime, type HostRuntimeHost } from './fixtures/host.ts'
 
+// Source ingress and consumer startup can exceed 5s under a parallel full-suite run.
+vi.setConfig({ testTimeout: 15_000 })
 const NOW = '2030-01-01T00:00:00.000Z'
 const FEISHU_KEY = feishuBotKey({ appId: 'cli_bot', botId: 'ou_bot' })
 
@@ -330,6 +332,64 @@ describe('source bindings and routing on HostRuntime', () => {
     expect(host.host.entryBindings.find('github-repo', 'acme/two')).toBeUndefined()
     await expect(host.host.contextFor(b.id, githubKind)).rejects.toThrow(/archived/i)
     expect(host.host.projects().find(project => project.id === b.id)?.status).toBe('archived')
+  }, 30_000)
+
+  it('does not load project cells without configured Sources during ingress recompute', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const a = host.registry.create({ name: 'No Source A', rootPath: host.dir('no-source-a') })
+    const b = host.registry.create({ name: 'No Source B', rootPath: host.dir('no-source-b') })
+    mountPlugin(applyGithub, host)
+    mountPlugin(applyFeishu, host)
+    await new Promise(resolve => setTimeout(resolve, 80))
+    expect(host.host.cell(a.id)).toBeUndefined()
+    expect(host.host.cell(b.id)).toBeUndefined()
+    expect(host.host.cells.size).toBe(0)
+    host.registry.create({ name: 'No Source C', rootPath: host.dir('no-source-c') })
+    await new Promise(resolve => setTimeout(resolve, 80))
+    expect(host.host.cells.size).toBe(0)
+  }, 15_000)
+
+  it('does not reload a hibernated project cell during ingress recompute and wakes it lazily on a routed Feishu event', async () => {
+    let lark!: string
+    let eventsFile!: string
+    let runsFile!: string
+    h = await startHostRuntime({ probe: setupProbe, seed: directory => {
+      eventsFile = join(directory, 'wake-events')
+      runsFile = join(directory, 'wake-runs')
+      writeFileSync(eventsFile, '')
+      lark = program(join(directory, 'lark-wake'), `if [ "$1" = event ]; then
+  echo 1 >> '${runsFile}'
+  echo '[event] ready' >&2
+  exec tail -n +1 -f '${eventsFile}'
+fi
+exit 0`)
+    } })
+    const host = h
+    const larkRuns = () => existsSync(runsFile) ? readFileSync(runsFile, 'utf8').trim().split('\n').filter(Boolean).length : 0
+    vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ chats: [], items: [], has_more: false } as never)
+    const project = host.registry.create({ name: 'Hibernated Ingress', rootPath: host.dir('hibernated-ingress') })
+    mountPlugin(applyFeishu, host)
+    seedProjectSettings(host, project.id, settings => ({ ...settings, sources: { ...settings.sources,
+      feishu: { enabled: true, config: { cli: lark, chats: [{ chatId: 'oc_wake', listen: 'mentions' }], directMessages: false } } } }))
+    await host.host.ensureCell(project.id)
+    expect(host.host.entryBindings.find('feishu-chat', `${FEISHU_KEY}:oc_wake`)).toBe(project.id)
+    await vi.waitFor(() => expect(larkRuns()).toBe(1), { timeout: 6000 })
+    await host.host.unloadCell(project.id)
+    expect(host.host.cell(project.id)).toBeUndefined()
+
+    // A registry change triggers ingress recompute; the hibernated cell must stay unloaded unless an event arrives.
+    host.registry.create({ name: 'Other Empty', rootPath: host.dir('other-empty-ingress') })
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(host.host.cell(project.id)).toBeUndefined()
+    expect(host.host.cell('other-empty-ingress')).toBeUndefined()
+
+    appendFileSync(eventsFile, JSON.stringify({ message_id: 'om_wake', chat_id: 'oc_wake', chat_type: 'group',
+      sender_id: 'ou_alice', sender_type: 'user', content: 'fix it', create_time: String(Date.now()),
+      mentions: [{ id: 'ou_bot', name: 'Bot' }] }) + '\n')
+    await vi.waitFor(() => expect(host.host.cell(project.id)).toBeDefined(), { timeout: 6000 })
+    const reloaded = host.host.cell(project.id)!
+    await vi.waitFor(() => expect(reloaded.store.triggers.get(feishuTriggerId('om_wake'))).toBeTruthy(), { timeout: 6000 })
   }, 30_000)
 
   it('starts one Feishu consumer for a resolved bot shared by two CLI wrappers, routes live events to the owning cell, and stops it after archive', async () => {

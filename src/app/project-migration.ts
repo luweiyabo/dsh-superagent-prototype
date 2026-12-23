@@ -893,6 +893,30 @@ function cleanupLegacyState(stateDir: string, journal: MigrationJournal): void {
   }
 }
 
+/** Rejects non-archived migrated projects whose root, execution root or managed checkout paths overlap one another. */
+function validateJournalEnvironments(stateDir: string, projects: JournalProject[]): void {
+  const active = projects.filter(project => project.record.status !== 'archived').map(project => ({
+    id: project.id,
+    paths: [
+      project.environment.rootPath !== undefined ? canonicalLoose(project.environment.rootPath) : undefined,
+      canonicalLoose(project.environment.executionRoot),
+      canonicalLoose(project.environment.managedCheckout ?? join(stateDir, 'projects', project.id, 'repo')),
+    ].filter((path): path is string => path !== undefined),
+  }))
+  for (let left = 0; left < active.length; left++) {
+    for (let right = left + 1; right < active.length; right++) {
+      const a = active[left]!, b = active[right]!
+      for (const aPath of a.paths) {
+        for (const bPath of b.paths) {
+          if (isSameOrWithin(aPath, bPath) || isSameOrWithin(bPath, aPath)) {
+            throw new Error(`Project ${a.id} path ${aPath} overlaps project ${b.id} path ${bPath}`)
+          }
+        }
+      }
+    }
+  }
+}
+
 async function completeMigration(options: {
   stateDir: string
   now: () => string
@@ -951,7 +975,31 @@ async function completeMigration(options: {
     assertNotSymlink(join(projectDir, 'gitconfig'))
   }
   const environments = new ProjectEnvironmentStore({ hostStateDir: stateDir })
-  for (const project of journal.projects) await environments.write(project.environment)
+  try {
+    validateJournalEnvironments(stateDir, journal.projects)
+    for (const project of journal.projects) {
+      if (project.record.status === 'archived') {
+        // Archived projects release dispatcher/gitconfig ownership so active projects can reuse their paths.
+        await environments.remove(project.id)
+        continue
+      }
+      await environments.write(project.environment)
+    }
+  } catch (error) {
+    // A deterministic environment failure before registry commit leaves no recoverable journal behind: roll back the
+    // environment entries and moved project directories so the legacy source state can be retried cleanly.
+    if (!journal.registryWritten) {
+      for (const project of journal.projects) {
+        try { await environments.remove(project.id) } catch { /* Best effort rollback of partial env state. */ }
+        try {
+          const targetPath = assertInside(projectsDir, join(projectsDir, project.id), 'Project directory')
+          if (pathExists(targetPath)) rmSync(targetPath, { recursive: true, force: true })
+        } catch { /* Best effort rollback of moved project state. */ }
+      }
+      try { if (pathExists(journalPath)) { assertNotSymlink(journalPath); unlinkSync(journalPath) } } catch { /* Best effort. */ }
+    }
+    throw error
+  }
 
   if (journal.globalMaxWorkers !== undefined) {
     assertNotSymlink(join(stateDir, 'host-config.json'))
@@ -1118,6 +1166,7 @@ async function migrateFresh(options: {
       ...(globalMaxWorkers !== undefined ? { globalMaxWorkers } : {}),
       registryWritten: false,
     }
+    validateJournalEnvironments(stateDir, journal.projects)
     writeJournal(journalPath, journal)
     journalWritten = true
     return await completeMigration({ stateDir, now, journal, journalPath, registryPath })

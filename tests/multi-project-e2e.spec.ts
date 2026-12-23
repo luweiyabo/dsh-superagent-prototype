@@ -11,11 +11,14 @@ import { Store } from '../src/app/store.ts'
 import { PROJECT_PRESET } from '../src/app/dsh-sessions.ts'
 import { projectOfSession, workerSessionId } from '../src/app/session-ids.ts'
 import type { Runtime } from '../src/app/runtime.ts'
+import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, feishuKind, feishuTriggerId } from '../src/sources/feishu.ts'
 import { feishuBotKey } from '../src/sources/feishu-router.ts'
 import { feishu, startHostRuntime, type HostRuntimeHost } from './fixtures/host.ts'
 import { gitEnv } from './fixtures/git.ts'
 
+// Multi-project end-to-end flows can exceed 5s under a parallel full-suite run.
+vi.setConfig({ testTimeout: 15_000 })
 const NOW = '2026-06-01T00:00:00.000Z'
 const FEISHU_KEY = feishuBotKey({ appId: 'cli_bot', botId: 'ou_bot' })
 
@@ -804,6 +807,115 @@ exit 0`
     expect(JSON.stringify(projectThread.body)).toContain('legacy-seed')
     const legacyTrigger = await host.api('GET', 'search?q=legacy-seed')
     expect(legacyTrigger.status).toBe(200)
+  }, 30_000)
+
+  it('consumes actual DSH Session IDs for remapped workers and entries across decoration, prompts, views, usage, resources, cleanup, and active work', async () => {
+    let remap = false
+    const remapped = new Map<string, string>()
+    let sequence = 0
+    h = await startHostRuntime({ actualSessionId: requested => {
+      if (!remap) return requested
+      if (!requested.startsWith('worker-') && !(requested.startsWith('superagent-') && requested.includes('-entry-'))) return requested
+      const existing = remapped.get(requested)
+      if (existing) return existing
+      const actual = requested.startsWith('worker-') ? `session-actual-worker-${++sequence}` : `session-actual-entry-${++sequence}`
+      remapped.set(requested, actual)
+      return actual
+    } })
+    const host = h
+    const project = host.registry.create({ name: 'Remapped IDs', rootPath: host.dir('remapped-ids') })
+    const cell = await host.host.ensureCell(project.id)
+    allowManual(cell)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    await cell.idle()
+    idleAgent(host, primary.sessionId)
+    expect(cell.hasActiveWork()).toBe(false)
+    remap = true
+
+    // A DSH-remapped entry Session is persisted with its role, listed, opened, transcribed, and counted as active work.
+    const entryRequested = `superagent-${project.id}-entry-e1`
+    await host.controller.create({ sessionId: entryRequested, cwd: project.rootPath, agentPreset: PROJECT_PRESET })
+    const entryActual = remapped.get(entryRequested)!
+    expect(entryActual).toMatch(/^session-actual-entry-/)
+    await vi.waitFor(() => expect(host.tools.get(entryActual)?.has('orchestrator_request')).toBe(true))
+    expect(cell.sessions.sessionRole(entryActual)).toBe('entry')
+    expect(cell.store.get(KV.dsh.sessions)?.entries).toContain(entryActual)
+    expect(host.host.entryBindings.find('dsh-session', entryActual)).toBe(project.id)
+    const listedEntries = await cell.sessionView.listSessions()
+    expect(listedEntries.find(session => session.id === entryActual)).toMatchObject({ role: 'entry', sessionAvailable: true })
+    expect(await cell.sessionView.open(entryActual)).toMatchObject({ kind: 'session', sessionId: entryActual })
+    expect(await cell.sessionView.transcript(entryActual)).toMatchObject({ sessionId: entryActual, role: 'entry' })
+    host.agents.get(entryActual)!.status = 'running'
+    expect(cell.hasActiveWork()).toBe(true)
+    idleAgent(host, entryActual)
+    await cell.idle()
+    expect(cell.hasActiveWork()).toBe(false)
+
+    // A DSH-remapped worker Session is still decorated, prompted under its actual ID, visible in ticket views, and accounted.
+    const accepted = await acceptManual(host, cell, 'remap-worker')
+    const workerRequested = accepted.sessionId
+    const workerActual = remapped.get(workerRequested) ?? cell.sessions.sessionIdForTicket(accepted.ticketId)
+    expect(workerActual).toMatch(/^session-actual-worker-/)
+    expect(cell.sessions.resolveSessionId(workerRequested)).toBe(workerActual)
+    expect(cell.sessions.sessionIdForTicket(accepted.ticketId)).toBe(workerActual)
+    expect(cell.sessions.ticketForSession(workerActual)).toBe(accepted.ticketId)
+    expect(cell.sessions.sessionRole(workerActual)).toBe('worker')
+    expect(host.agents.get(workerActual)?.status).toBe('running')
+    expect(host.tools.get(workerActual)?.has('orchestrator_report')).toBe(true)
+    expect(host.tools.get(workerActual)?.has('orchestrator_request')).not.toBe(true)
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === workerActual && delivery.text.includes(accepted.ticketId))).toBe(true)
+    expect(JSON.stringify(await host.runTool(workerActual, 'orchestrator_read', { resource: `ticket/${accepted.ticketId}` }))).toContain(accepted.ticketId)
+    const listedWorker = await cell.sessionView.listSessions()
+    expect(listedWorker.find(session => session.id === workerActual)).toMatchObject({ role: 'worker', ticketId: accepted.ticketId })
+    expect(await cell.sessionView.transcript(workerActual)).toMatchObject({ sessionId: workerActual, ticketId: accepted.ticketId, role: 'worker' })
+    expect((await host.api('GET', `projects/${project.id}/tickets/${accepted.ticketId}`)).body)
+      .toMatchObject({ sessionId: workerActual, assignments: [expect.objectContaining({ ref: workerActual })] })
+    const workerAgent = host.agents.get(workerActual)!
+    host.ctx.emit('session/event', (workerAgent as unknown as { session: unknown }).session as never,
+      { type: 'assistant/message', data: { usage: { inputTokens: 11, outputTokens: 7 } } } as never)
+    expect(cell.metrics.usageRecords({ sessionId: workerActual })).toEqual([
+      expect.objectContaining({ sessionId: workerActual, ticketId: accepted.ticketId, inputTokens: 11, outputTokens: 7 }),
+    ])
+
+    // Workspace cleanup recognizes the remapped actual worker ID and archives it when idle.
+    const workerDirectory = cell.store.tickets.get(accepted.ticketId)!.execution!.directory!
+    const workspace = await host.workspaceRegistry.create(workerDirectory)
+    await workspace.attachSession(workerActual)
+    idleAgent(host, workerActual)
+    expect(await cell.cleanupWorkerWorkspaces(false)).toContain(workerDirectory)
+    expect(host.workspaceRegistry.archivedSessionIds).toContain(workerActual)
+    expect((await host.api('GET', `projects/${project.id}/sessions`)).body)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: workerActual, role: 'worker' }),
+        expect.objectContaining({ id: entryActual, role: 'entry' })]))
+  }, 30_000)
+
+  it('serializes project registry mutations with settings saves so conflicting path changes never both persist', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const alpha = host.registry.create({ name: 'Lock Alpha', rootPath: host.dir('lock-alpha') })
+    const beta = host.registry.create({ name: 'Lock Beta', rootPath: host.dir('lock-beta') })
+    const ca = await host.host.ensureCell(alpha.id)
+    await host.host.ensureCell(beta.id)
+    const shared = host.dir('lock-shared')
+    const nested = host.dir('lock-shared/nested')
+    const block = ca.settings.block('executor')
+    const [patched, saved] = await Promise.allSettled([
+      host.api('PATCH', `projects/${beta.id}`, { rootPath: nested }),
+      ca.settings.save('executor', { ...block.value as Record<string, unknown>, directory: shared }, block.revision, 'panel'),
+    ])
+    const patchOk = patched.status === 'fulfilled' && patched.value.status === 200
+    const saveOk = saved.status === 'fulfilled'
+    expect(patchOk).not.toBe(saveOk)
+    if (patchOk) {
+      expect(host.registry.get(beta.id)?.rootPath).toBe(realpathSync(nested))
+      expect(ca.store.settings().executor.directory).toBe('')
+      expect(saved.status).toBe('rejected')
+    } else {
+      expect(patched.status).toBe('fulfilled')
+      expect((patched as PromiseFulfilledResult<{ status: number }>).value.status).toBe(409)
+      expect(host.registry.get(beta.id)?.rootPath).toBe(realpathSync(beta.rootPath!))
+      expect(ca.store.settings().executor.directory).toBe(shared)
+    }
   }, 30_000)
 
   it('unloads an idle project cell and wakes it from a DSH Session event with its database intact (spec §15.6)', async () => {

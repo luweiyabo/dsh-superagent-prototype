@@ -185,6 +185,22 @@ describe('project environment dispatcher', () => {
     expect(() => credential(rootB, 'a', cliA)).toThrow()
   })
 
+  it('rejects a linked worktree whose git common directory belongs to another project', async () => {
+    await writeAB()
+    const paths = await writeHostDispatcher({ hostStateDir: host })
+    const safeGit = gitEnv({ GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' })
+    execFileSync('git', ['init', '-q', rootB], { env: safeGit })
+    execFileSync('git', ['-C', rootB, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-q', '-m', 'init'], { env: safeGit })
+    const worktree = join(execRootA, 'cross-worktree')
+    execFileSync('git', ['-C', rootB, 'worktree', 'add', '-q', worktree, '-b', 'cross-wt'], { env: safeGit })
+    // The worktree path and top-level belong to project A, but its gitdir/common-dir live under project B.
+    expect(store.resolveByCwd(worktree)?.projectId).toBe('a')
+    const dispatch = join(paths.workerBinDir, 'dispatch.mjs')
+    expect(() => execFileSync(process.execPath, [dispatch, 'credential', 'a', cliA],
+      { cwd: worktree, encoding: 'utf8', env: gitEnv({ SUPERAGENT_PROJECT_ID: 'a' }), stdio: ['ignore', 'pipe', 'pipe'] }))
+      .toThrow(/Repository path does not belong to project a/)
+  })
+
   it('serves real git credential fills only for the matching project identity', async () => {
     const projC = join(host, 'proj-c'); mkdirSync(projC)
     const rootC = realpathSync(projC)

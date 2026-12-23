@@ -3,6 +3,18 @@
 /** Role a managed DSH Session plays inside one project cell. */
 export type SessionRole = 'primary' | 'fallback' | 'entry' | 'worker'
 
+/** Persisted project-scoped mapping between logical/requested Session IDs and actual DSH Session IDs. */
+export interface StoredSessionMappings {
+  /** Requested or logical Session ID -> actual Session ID returned by DSH. */
+  aliases: Record<string, string>
+  /** Actual Session ID -> requested or logical Session ID. */
+  logical: Record<string, string>
+  /** Ticket ID -> actual worker Session ID. */
+  workers: Record<string, string>
+  /** Actual DSH Session ID -> explicit role assigned to it. */
+  roles: Record<string, SessionRole>
+}
+
 const PROJECT_ID = /^[a-z0-9][a-z0-9-]*$/
 /** Non-default master session: `superagent-<projectId>-<primary|fallback>-<epoch>`, optionally with ContextGovernor's `-e<epoch>` suffix. */
 const MASTER = /^superagent-(.+)-(primary|fallback)-(\d+)(?:-e\d+)?$/

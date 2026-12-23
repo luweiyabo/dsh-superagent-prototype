@@ -178,15 +178,37 @@ export class GithubIngress {
   private async recompute(): Promise<void> {
     const projects = (this.host.projects?.() ?? []).filter(project => project.status === 'active' || project.status === 'paused')
     const entries = new Map<string, { ctx: SourceContext; enabled: boolean }>()
-    for (const project of projects) {
-      if (this.stopped) return
-      let ctx: SourceContext
-      try { ctx = await this.host.contextFor!(project.id, githubKind) } catch { continue }
-      try { await ctx.ready } catch { continue }
-      if (this.stopped) return
-      let enabled = false
-      try { enabled = ctx.config<GithubConfig>(SOURCE) !== undefined } catch { enabled = false }
-      entries.set(project.id, { ctx, enabled })
+    if (typeof this.host.ingressProjects === 'function') {
+      const descriptors = await this.host.ingressProjects()
+      const byId = new Map(descriptors.map(project => [project.id, project]))
+      for (const project of projects) {
+        if (this.stopped) return
+        const descriptor = byId.get(project.id)
+        if (!descriptor) continue
+        const enabled = descriptor.configs[SOURCE] !== undefined
+        if (!enabled) continue
+        if (descriptor.hibernated && !descriptor.loaded) {
+          const loop = this.loops.get(project.id)
+          if (loop) { loop.controller.abort(); this.loops.delete(project.id) }
+          continue
+        }
+        let ctx: SourceContext
+        try { ctx = await this.host.contextFor!(project.id, githubKind) } catch { continue }
+        try { await ctx.ready } catch { continue }
+        if (this.stopped) return
+        entries.set(project.id, { ctx, enabled: true })
+      }
+    } else {
+      for (const project of projects) {
+        if (this.stopped) return
+        let ctx: SourceContext
+        try { ctx = await this.host.contextFor!(project.id, githubKind) } catch { continue }
+        try { await ctx.ready } catch { continue }
+        if (this.stopped) return
+        let enabled = false
+        try { enabled = ctx.config<GithubConfig>(SOURCE) !== undefined } catch { enabled = false }
+        entries.set(project.id, { ctx, enabled })
+      }
     }
     if (this.stopped) return
     this.contexts.clear()

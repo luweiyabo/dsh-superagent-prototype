@@ -35,6 +35,7 @@ type RegisteredTool = { name: string; execute: (args: unknown, execution: { sign
 type FakeAgent = {
   id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }
   cancel: Mock; inject: Mock<(message: UserMessage) => void>; steer: Mock<(message: UserMessage) => void>; followup: Mock<(message: UserMessage) => void>
+  whenIdle: () => Promise<void>
 }
 /** A text message, as DSH's job tools and subagents send their notices. */
 const notice = (id: string, text: string) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'tool-jobs', form: 'notice' } }) as unknown as UserMessage
@@ -164,12 +165,26 @@ export async function startRuntime(seed?: (store: Store) => void) {
     return { done, collected: { stdout: reader(answers[argv.join(' ')] ?? ''), stderr: reader('') } }
   }) }
   const agents = new Map<string, FakeAgent>()
+  const announced = new Set<string>()
   /** Each Session's next step, which takes the messages that wait for one. */
   const steps = new Map<string, () => void>(), claims = new Map<string, () => void>()
   const tools = new Map<string, Map<string, RegisteredTool>>()
   const deliveries = vi.fn<(request: Delivery) => void>()
   let http!: HttpHandler
-  const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
+  // As in DSH, agent/created is a serial awaited dispatch; an agent is announced once live and on resume.
+  const announceAgent = async (id: string, source: 'startup' | 'resume'): Promise<void> => {
+    if (announced.has(id)) return
+    const agent = agents.get(id)
+    if (!agent) return
+    announced.add(id)
+    try { await ctx.serial('agent/created', { agent, source } as never) }
+    catch (error) { announced.delete(id); throw error }
+  }
+  const resolveDefault = async (id: string) => {
+    if (!agents.has(id)) return { error: { code: 'session/not-found' } }
+    await announceAgent(id, 'resume')
+    return { agent: agents.get(id) }
+  }
   const catalog: ModelCatalog = { default: { provider: 'host', model: 'default' }, routableProviders: [], groups: [], failures: [] }
   const modelController = { catalog: vi.fn(async (): Promise<ModelCatalog> => catalog) }
   const controller = {
@@ -234,6 +249,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
         get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
         // Once its turn ended, as DSH's does.
         whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { idle.push(resolve) }) } as never)
+      await announceAgent(sessionId, 'startup')
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(resolveDefault), rename: vi.fn(async () => {}),
     prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
@@ -315,10 +331,17 @@ export async function startHostRuntime(options: {
   probe?: (argv: readonly string[]) => string | Promise<string>
   /** Simulates DSH returning a different actual Session ID for a requested create. */
   actualSessionId?: (requested: string) => string
+  /** Reuses an existing host state directory instead of creating a fresh one. */
+  directory?: string
+  /** Leaves the host state directory in place on stop, for restart tests. */
+  keepDirectory?: boolean
 } = {}) {
-  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'orchestrator-host-runtime-')))
+  const directory = options.directory
+    ? realpathSync(options.directory)
+    : realpathSync(mkdtempSync(join(tmpdir(), 'orchestrator-host-runtime-')))
   options.seed?.(directory)
   const agents = new Map<string, FakeAgent>()
+  const announced = new Set<string>()
   const tools = new Map<string, Map<string, RegisteredTool>>()
   /** Calls received by the inherited parent `bash`/`pwsh` tools, proving how worker shell wrappers rewrite commands. */
   const shellCalls: { sessionId: string; tool: 'bash' | 'pwsh'; args: Record<string, unknown> }[] = []
@@ -383,7 +406,20 @@ export async function startHostRuntime(options: {
     }),
     get archivedSessionIds() { return [...archivedSessions] },
   }
-  const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
+  // As in DSH, agent/created is a serial awaited dispatch; an agent is announced once live and on resume.
+  const announceAgent = async (id: string, source: 'startup' | 'resume'): Promise<void> => {
+    if (announced.has(id)) return
+    const agent = agents.get(id)
+    if (!agent) return
+    announced.add(id)
+    try { await ctx.serial('agent/created', { agent, source } as never) }
+    catch (error) { announced.delete(id); throw error }
+  }
+  const resolveDefault = async (id: string) => {
+    if (!agents.has(id)) return { error: { code: 'session/not-found' } }
+    await announceAgent(id, 'resume')
+    return { agent: agents.get(id) }
+  }
   const catalog: ModelCatalog = { default: { provider: 'host', model: 'default' }, routableProviders: [], groups: [], failures: [] }
   const modelController = { catalog: vi.fn(async (): Promise<ModelCatalog> => catalog) }
   const controller = {
@@ -477,6 +513,7 @@ export async function startHostRuntime(options: {
         get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
         whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolveIdle => { idle.push(resolveIdle) }),
       } as never)
+      await announceAgent(sessionId, 'startup')
       return { sessionId, agentPreset: request.agentPreset }
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(resolveDefault), rename: vi.fn(async () => {}),
@@ -568,7 +605,7 @@ export async function startHostRuntime(options: {
   const emitAgentCreated = async (sessionId: string): Promise<void> => {
     const agent = agents.get(sessionId)
     if (!agent) throw new Error(`Unknown agent: ${sessionId}`)
-    await ctx.parallel('agent/created', { agent, source: 'resume' } as never)
+    await ctx.serial('agent/created', { agent, source: 'resume' } as never)
   }
   /** Announces a live Session as `session/created`, as DSH does when a persisted Session is loaded. */
   const emitSessionCreated = (sessionId: string): void => {
@@ -580,7 +617,7 @@ export async function startHostRuntime(options: {
     try { await host.stop() } finally {
       disposeHttp()
       vi.restoreAllMocks()
-      rmSync(directory, { recursive: true, force: true })
+      if (!options.keepDirectory) rmSync(directory, { recursive: true, force: true })
     }
   }
   return {

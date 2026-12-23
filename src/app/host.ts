@@ -17,14 +17,14 @@ import { DEFAULT_OPERATOR_ID, projectOperatorId, withDshOperator } from './opera
 import { OpsService, type BackupRecord, type DiagnosticCheck, type DiskStatus, type RestoreResult } from './ops.ts'
 import { migrateLegacyProjects } from './project-migration.ts'
 import { ProjectEnvironmentStore } from './project-env.ts'
-import { ProjectRegistry, type ProjectRecord } from './projects.ts'
+import { ProjectRegistry, type ProjectCreateInput, type ProjectPatch, type ProjectRecord } from './projects.ts'
 import { installHostEnvironment, type ProjectCapabilities } from './project-setup.ts'
 import { ProjectSessionManager } from './dsh-sessions.ts'
 import { Runtime, type ProjectCellOptions } from './runtime.ts'
 import { redactSecrets, redactValue, SecurityService } from './security.ts'
 import { Store } from './store.ts'
 import { WorkerScheduler } from './worker-scheduler.ts'
-import type { Health, SourceHost, SourceContext } from '../sources/host.ts'
+import type { Health, SourceHost, SourceContext, SourceHostIngressProject } from '../sources/host.ts'
 import type { SourceKind } from '../sources/kind.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { createDshKind } from '../sources/dsh.ts'
@@ -65,6 +65,8 @@ export class HostRuntime extends Service implements SourceHost {
   private readonly projectFeishuBots = new Map<string, FeishuBot | undefined>()
   private readonly pendingSourceSaves = new Map<string, { bindings: EntryBindingInput[]; bot: FeishuBot | undefined }>()
   private readonly cellContexts = new Map<string, { cell: Runtime; kinds: Map<string, SourceContext> }>()
+  /** Project cells explicitly unloaded/hibernated; ingress recompute skips reloading them until an event wakes them. */
+  private readonly hibernated = new Set<string>()
   private settingsSaveQueue: Promise<void> = Promise.resolve()
   private readonly disposeAgentCreated: () => void
   private readonly disposeSessionCreated: () => void
@@ -145,6 +147,7 @@ export class HostRuntime extends Service implements SourceHost {
     this.environments = new ProjectEnvironmentStore({ hostStateDir: stateDir })
     this.bindingsStore = new EntryBindingStore({ stateDir, onChange: () => { this.notifyProjectsChanged() } })
     this.hostOps = new OpsService({ stateDir, stateFiles: HOST_STATE_FILES })
+    await this.reconcileArchivedEnvironments()
     this.reconcileRegistryBindings()
     await this.ensureHostEnvironment()
     const registered = this.registryStore.list()
@@ -208,6 +211,18 @@ export class HostRuntime extends Service implements SourceHost {
     this.notifyProjectsChanged()
   }
 
+  /** Removes environment, dispatcher index and gitconfig traces left by archived projects at startup. */
+  private async reconcileArchivedEnvironments(): Promise<void> {
+    const registry = this.registryStore, environments = this.environments
+    if (!registry || !environments) return
+    for (const project of registry.list()) {
+      if (project.status !== 'archived') continue
+      try { await environments.remove(project.id) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not remove the environment for archived project %s: %s', project.id, String(error))
+      }
+    }
+  }
+
   /** Ensures the project database exists and has explicit operator identity, DSH allowlist, and environment wiring; coalesces concurrent runs. */
   private ensureProjectBootstrap(project: ProjectRecord, options: { ignoreCell?: boolean } = {}): Promise<void> {
     const existing = this.bootstrapPromises.get(project.id)
@@ -253,7 +268,11 @@ export class HostRuntime extends Service implements SourceHost {
     }
   }
 
-  /** Writes an explicit operatorId and DSH allowlist entry in one transaction with an audit event when missing; repeated runs are no-ops. */
+  /**
+   * Writes an explicit operatorId and DSH allowlist entry once on first bootstrap with an audit event; a persisted
+   * bootstrap marker makes later runs no-ops, so an operator intentionally removed from the allowlist stays removed
+   * across restarts instead of being re-added.
+   */
   private bootstrapOperatorSettings(store: Store, projectId: string): { settings: Settings; changed: boolean } {
     const settings = store.settings()
     const revision = store.get(KV.settings.revision)
@@ -273,18 +292,56 @@ export class HostRuntime extends Service implements SourceHost {
       const parsed = OperatorIdSchema.safeParse(candidate)
       operatorId = parsed.success ? parsed.data : (projectOperatorId(settings) || DEFAULT_OPERATOR_ID)
     }
-    const allowed = settings.policy.sources.dsh?.allowed.some(entry => entry.id.toLowerCase() === operatorId.toLowerCase()) === true
+    const security = new SecurityService({ kv: store })
+    const marker = store.get(KV.project.bootstrap)
+    if (marker) {
+      // Bootstrap already ran: never re-add an allowlist entry removed for the same operator. Only restore a dropped
+      // DSH Source instance, or sync an explicit operator identity changed outside Settings.save (e.g. seeded data).
+      const operatorChanged = explicit && marker.operatorId !== operatorId
+      const sourceMissing = settings.sources.dsh === undefined
+      if (!operatorChanged && !sourceMissing) return { settings, changed: false }
+      const sources = sourceMissing ? { ...settings.sources, dsh: { enabled: true, config: {} } } : settings.sources
+      const next = operatorChanged
+        ? withDshOperator(SettingsSchema.parse({ ...settings, operatorId, sources }), operatorId)
+        : SettingsSchema.parse({ ...settings, operatorId, sources })
+      store.atomic(() => {
+        store.saveSettings(next, { source: 'internal', policyVersion: '', policyChanged: false, notified: [] })
+        if (operatorChanged) {
+          security.audit({ action: 'dsh.bootstrap', subject: projectId, outcome: 'ok', detail: { projectId, operatorId } })
+        }
+        if (operatorChanged) store.set(KV.project.bootstrap, { operatorId, at: new Date().toISOString() })
+      })
+      return { settings: store.settings(), changed: true }
+    }
+    // Projects bootstrapped or migrated by an earlier version have no marker yet; their existing audit records prove
+    // bootstrap already ran, so a removed allowlist entry must not be re-added on upgrade.
+    const priorBootstrap = security.events({ action: 'dsh.bootstrap' }).length > 0
+      || (explicit && security.events({ action: 'project.migrate' }).length > 0)
     const sourceMissing = settings.sources.dsh === undefined
-    if (explicit && allowed && !sourceMissing) return { settings, changed: false }
+    if (priorBootstrap) {
+      const next = sourceMissing
+        ? SettingsSchema.parse({ ...settings, operatorId, sources: { ...settings.sources, dsh: { enabled: true, config: {} } } })
+        : settings
+      store.atomic(() => {
+        if (sourceMissing) store.saveSettings(next, { source: 'internal', policyVersion: '', policyChanged: false, notified: [] })
+        store.set(KV.project.bootstrap, { operatorId, at: new Date().toISOString() })
+      })
+      return { settings: store.settings(), changed: sourceMissing }
+    }
+    const allowed = settings.policy.sources.dsh?.allowed.some(entry => entry.id.toLowerCase() === operatorId.toLowerCase()) === true
+    if (explicit && allowed && !sourceMissing) {
+      store.atomic(() => { store.set(KV.project.bootstrap, { operatorId, at: new Date().toISOString() }) })
+      return { settings, changed: false }
+    }
     const sources = sourceMissing ? { ...settings.sources, dsh: { enabled: true, config: {} } } : settings.sources
     const next = withDshOperator(SettingsSchema.parse({ ...settings, operatorId, sources }), operatorId)
     const shouldAudit = !explicit || !allowed
-    const security = new SecurityService({ kv: store })
     store.atomic(() => {
       store.saveSettings(next, { source: 'internal', policyVersion: '', policyChanged: false, notified: [] })
       if (shouldAudit) {
         security.audit({ action: 'dsh.bootstrap', subject: projectId, outcome: 'ok', detail: { projectId, operatorId } })
       }
+      store.set(KV.project.bootstrap, { operatorId, at: new Date().toISOString() })
     })
     return { settings: store.settings(), changed: true }
   }
@@ -356,6 +413,12 @@ export class HostRuntime extends Service implements SourceHost {
     if (!this.initialized || this.closing) return
     const project = this.projectForCwd(cwd)
     if (!project || project.status === 'archived') return
+    // DSH dispatches agent/created serially and awaits every listener. During cell load/unload, awaiting the in-flight
+    // transition here would deadlock (initialization or teardown can be waiting on this same Session creation).
+    if (this.loading.has(project.id) || this.unloading.has(project.id)) {
+      this.adoptAfterSettled(agent, project.id)
+      return
+    }
     try {
       const cell = await this.ensureCell(project.id)
       if (this.closing) return
@@ -364,6 +427,23 @@ export class HostRuntime extends Service implements SourceHost {
     } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not adopt Session %s for project %s: %s', agent.id, project.id, String(error))
     }
+  }
+
+  /** Schedules adoption without blocking serial agent/created while a cell load/unload settles, skipping hibernated cells. */
+  private adoptAfterSettled(agent: Agent, projectId: string): void {
+    const attempt = (): void => {
+      if (this.closing) return
+      const pending = this.loading.get(projectId) ?? this.unloading.get(projectId)
+      if (pending) {
+        void pending.then(() => { queueMicrotask(attempt) }, () => { queueMicrotask(attempt) })
+        return
+      }
+      const project = this.registryStore?.get(projectId)
+      if (!project || project.status === 'archived') return
+      if (!this.cells.has(projectId) && this.hibernated.has(projectId)) return
+      void this.adoptAgent(agent)
+    }
+    queueMicrotask(attempt)
   }
 
   /** Loads and decorates the owning cell when an existing DSH Session is opened or announced. */
@@ -515,7 +595,8 @@ export class HostRuntime extends Service implements SourceHost {
         dshSessions: {
           claimRequest: sessionId => this.projectSessions.claimRequest(sessionId),
           checkLease: sessionId => this.projectSessions.checkLease(sessionId),
-          runWithLease: <T>(sessionId: string, work: () => T | Promise<T>) => this.projectSessions.runWithLease(sessionId, work),
+          runWithLease: <T>(sessionId: string, work: () => T | Promise<T>, signal?: AbortSignal) =>
+            this.projectSessions.runWithLease(sessionId, work, signal),
           ensureBrain: projectId => this.projectSessions.ensureBrain(projectId),
         },
       },
@@ -534,6 +615,7 @@ export class HostRuntime extends Service implements SourceHost {
       if (!current || current.status === 'archived') throw new Error(`Project is archived: ${project.id}`)
       if (this.closing) throw new Error('HostRuntime is stopping')
       this.cells.set(project.id, cell)
+      this.hibernated.delete(project.id)
       this.scheduler.refresh()
       this.notifyProjectsChanged()
       return cell
@@ -627,7 +709,15 @@ export class HostRuntime extends Service implements SourceHost {
    * teardown (archive and host stop) uses `forceUnloadCell`.
    */
   async unloadCell(projectId: string, options: { keepCell?: boolean } = {}): Promise<void> {
-    await this.unloadCellInternal(projectId, false, options.keepCell === true)
+    const loaded = this.cells.has(projectId)
+    // Mark before stopping so an agent/created emitted during teardown does not wake the hibernated cell after unload.
+    if (loaded && !options.keepCell && !this.cells.get(projectId)?.hasActiveWork()) this.hibernated.add(projectId)
+    try {
+      await this.unloadCellInternal(projectId, false, options.keepCell === true)
+    } catch (error) {
+      if (loaded && !options.keepCell) this.hibernated.delete(projectId)
+      throw error
+    }
   }
 
   /** Stops and removes a project's cell regardless of active work, for reload, archive and host shutdown. */
@@ -716,9 +806,121 @@ export class HostRuntime extends Service implements SourceHost {
     return this.loadCell(current, existing)
   }
 
-  /** Applies a project lifecycle action; pause keeps the cell loaded under its pause gate, archive unloads and drops its env entry. */
+  /** Serializes host-level registry, binding and settings mutations on the same queue as settings saves. */
+  withHostLock<T>(work: () => Promise<T>): Promise<T> {
+    return this.withSettingsSaveLock(work)
+  }
+
+  /** Creates a project and bootstraps its database/environment under the host mutation lock, rolling back on failure. */
+  async createProject(input: ProjectCreateInput): Promise<ProjectRecord> {
+    if (!this.initialized) await this.ready
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    return this.withSettingsSaveLock(async () => {
+      const created = registry.create(input)
+      try {
+        await this.ensureProjectBootstrap(created)
+        return created
+      } catch (error) {
+        this.bootstrapCompleted.delete(created.id)
+        this.projectCapabilities.delete(created.id)
+        try { this.entryBindings.releaseProject(created.id) } catch { /* Best effort rollback. */ }
+        this.projectFeishuBots.delete(created.id)
+        try {
+          if (registry.get(created.id)?.status !== 'archived') registry.action(created.id, 'archive')
+          await this.forceUnloadCell(created.id)
+          if (this.environments) await this.environments.remove(created.id)
+          if (registry.get(created.id)) registry.remove(created.id)
+        } catch { /* Preserve the original bootstrap failure. */ }
+        throw error
+      }
+    })
+  }
+
+  /** Validates repository bindings for a project patch against the current host entry bindings. */
+  private validateRepositoryBinding(projectId: string, repository: string | undefined): void {
+    const existing = this.entryBindings.list().filter(binding => binding.projectId === projectId && binding.kind !== 'github-repo')
+      .map(binding => ({ kind: binding.kind, key: binding.key }))
+    const desired = repository?.trim().toLowerCase()
+    const next = desired ? [...existing, { kind: 'github-repo' as const, key: desired }] : existing
+    this.entryBindings.validate(projectId, next)
+  }
+
+  /** Applies a project metadata patch under the host mutation lock, validating repository and root-path conflicts first. */
+  async updateProject(projectId: string, patch: ProjectPatch): Promise<ProjectRecord> {
+    if (!this.initialized) await this.ready
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    const current = registry.get(projectId)
+    if (!current) throw new Error(`Unknown project: ${projectId}`)
+    if (current.status === 'archived') throw new Error(`Project is archived: ${projectId}`)
+    const hadCell = this.cells.has(projectId)
+    const repositoryChanged = 'repository' in patch && patch.repository !== current.repository
+    const updated = await this.withSettingsSaveLock(async () => {
+      const latest = registry.get(projectId)
+      if (!latest) throw new Error(`Unknown project: ${projectId}`)
+      if (latest.status === 'archived') throw new Error(`Project is archived: ${projectId}`)
+      if ('repository' in patch) this.validateRepositoryBinding(projectId, patch.repository)
+      if ('rootPath' in patch && patch.rootPath !== undefined) this.validateProjectPaths(projectId, { rootPath: patch.rootPath })
+      const next = registry.update(projectId, patch)
+      if ('rootPath' in patch) await this.syncProjectEnvironment(projectId)
+      return next
+    })
+    if (hadCell && repositoryChanged) await this.reloadCell(projectId)
+    return updated
+  }
+
+  /** Removes a paused or archived project under the host mutation lock, closing its cell and releasing bindings/env. */
+  async removeProject(projectId: string): Promise<ProjectRecord> {
+    if (!this.initialized) await this.ready
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    return this.withSettingsSaveLock(async () => {
+      const record = registry.get(projectId)
+      if (!record) throw new Error(`Unknown project: ${projectId}`)
+      if (record.status === 'active') throw new Error('Only paused or archived projects can be removed')
+      if (record.status !== 'archived') await this.archiveProject(projectId)
+      const removed = registry.remove(projectId)
+      this.bootstrapCompleted.delete(projectId)
+      this.projectCapabilities.delete(projectId)
+      this.hibernated.delete(projectId)
+      this.notifyProjectsChanged()
+      return removed
+    })
+  }
+
+  /** Applies a project lifecycle action under the host mutation lock; pause keeps the cell loaded under its pause gate, archive unloads and drops its env entry. */
   async projectAction(projectId: string, action: 'pause' | 'resume' | 'archive' | 'restore'): Promise<ProjectRecord> {
     if (!this.initialized) await this.ready
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    return this.withSettingsSaveLock(() => this.projectActionUnlocked(projectId, action))
+  }
+
+  private async archiveProject(projectId: string): Promise<ProjectRecord> {
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    const record = registry.action(projectId, 'archive')
+    this.bootstrapCompleted.delete(projectId)
+    this.projectCapabilities.delete(projectId)
+    this.hibernated.delete(projectId)
+    try { this.entryBindings.releaseProject(projectId); this.projectFeishuBots.delete(projectId) } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not release entry bindings for project %s: %s', projectId, String(error))
+    }
+    try {
+      await this.forceUnloadCell(projectId)
+    } finally {
+      this.hibernated.delete(projectId)
+      try { if (this.environments) await this.environments.remove(projectId) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not remove the environment for project %s: %s', projectId, String(error))
+      }
+      this.scheduler.refresh()
+      this.notifyProjectsChanged()
+    }
+    return record
+  }
+
+  private async projectActionUnlocked(projectId: string, action: 'pause' | 'resume' | 'archive' | 'restore'): Promise<ProjectRecord> {
     const registry = this.registryStore
     if (!registry) throw new Error('HostRuntime is not ready')
     if (action === 'restore') {
@@ -731,46 +933,37 @@ export class HostRuntime extends Service implements SourceHost {
             { cause: error })
         }
         const bindings = this.bindingsForSourceState(projectId, settings, bot)
-        const record = await this.withSettingsSaveLock(async () => {
-          try { this.entryBindings.validate(projectId, bindings) } catch (error) {
-            throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`)
-          }
-          const restored = registry.action(projectId, action)
+        const executionRoot = settings.executor.directory || join(registry.stateDirOf(projectId), 'work')
+        let restored: ProjectRecord | undefined
+        try {
+          this.validateProjectPaths(projectId, {
+            ...(existing.rootPath !== undefined ? { rootPath: existing.rootPath } : {}),
+            executionRoot,
+          })
+          this.entryBindings.validate(projectId, bindings)
+          restored = registry.action(projectId, action)
+          this.entryBindings.claim(projectId, bindings)
+          this.projectFeishuBots.set(projectId, bot)
+          this.bootstrapCompleted.delete(projectId)
+          await this.ensureProjectBootstrap(restored)
+        } catch (error) {
+          // Restore must fail closed: roll the registry status back to archived and release the claimed bindings/env.
+          this.bootstrapCompleted.delete(projectId)
+          this.projectCapabilities.delete(projectId)
+          try { this.entryBindings?.releaseProject(projectId) } catch { /* Best effort rollback. */ }
+          this.projectFeishuBots.delete(projectId)
           try {
-            this.entryBindings.claim(projectId, bindings)
-          } catch (error) {
-            try {
-              if (this.registryStore?.get(projectId)?.status === 'paused') this.registryStore.action(projectId, 'archive')
-            } catch { /* Best effort rollback to archived. */ }
-            throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`)
-          }
-          return restored
-        })
-        this.projectFeishuBots.set(projectId, bot)
-        this.bootstrapCompleted.delete(projectId)
-        try { await this.ensureProjectBootstrap(record) } catch (error) {
-          this.ctx.logger.warn('dsh-superagent could not bootstrap restored project %s: %s', projectId, String(error))
+            if (registry.get(projectId)?.status !== 'archived') registry.action(projectId, 'archive')
+          } catch { /* Best effort rollback to archived. */ }
+          try { if (this.environments) await this.environments.remove(projectId) } catch { /* Best effort rollback. */ }
+          throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
         }
         this.notifyProjectsChanged()
-        return record
+        return restored
       }
     }
+    if (action === 'archive') return this.archiveProject(projectId)
     const record = registry.action(projectId, action)
-    if (action === 'archive') {
-      this.bootstrapCompleted.delete(projectId)
-      this.projectCapabilities.delete(projectId)
-      try { this.entryBindings.releaseProject(projectId); this.projectFeishuBots.delete(projectId) } catch (error) {
-        this.ctx.logger.warn('dsh-superagent could not release entry bindings for project %s: %s', projectId, String(error))
-      }
-      try {
-        await this.forceUnloadCell(projectId)
-      } finally {
-        if (this.environments) await this.environments.remove(projectId)
-        this.scheduler.refresh()
-        this.notifyProjectsChanged()
-      }
-      return record
-    }
     const cell = this.cells.get(projectId)
     if (cell) {
       cell.project.status = record.status
@@ -843,6 +1036,17 @@ export class HostRuntime extends Service implements SourceHost {
 
   private async projectSettingsChanged(projectId: string, block: string, _before: Settings, after: Settings): Promise<void> {
     const record = this.registryStore?.get(projectId)
+    if (block === 'operator') {
+      const cell = this.cells.get(projectId)
+      if (cell) {
+        const marker = cell.store.get(KV.project.bootstrap)
+        if (marker) {
+          cell.store.atomic(() => {
+            cell.store.set(KV.project.bootstrap, { ...marker, operatorId: after.operatorId, at: new Date().toISOString() })
+          })
+        }
+      }
+    }
     if (block === 'source:feishu') {
       const key = this.pendingSourceKey(projectId, block)
       const pending = this.pendingSourceSaves.get(key)
@@ -877,6 +1081,48 @@ export class HostRuntime extends Service implements SourceHost {
   /** Non-archived and archived project summaries visible to shared source ingress plugins. */
   projects(): { id: string; status: string }[] {
     return this.registryStore?.list().map(project => ({ id: project.id, status: project.status })) ?? []
+  }
+
+  /**
+   * Lightweight ingress descriptors for active/paused projects: registry status, parsed stored Source configurations and
+   * resolved Feishu bot metadata, read without loading project cells. Hibernated cells stay unloaded until an event.
+   */
+  async ingressProjects(): Promise<SourceHostIngressProject[]> {
+    if (!this.initialized) await this.ready
+    const registry = this.registryStore
+    if (!registry) return []
+    const result: SourceHostIngressProject[] = []
+    for (const project of registry.list()) {
+      if (project.status !== 'active' && project.status !== 'paused') continue
+      const settings = this.readProjectSettings(project.id)
+      const configs: Record<string, Record<string, unknown>> = {}
+      for (const [kindId, entry] of Object.entries(settings.sources)) {
+        if (entry.enabled === false) continue
+        const kind = this.hostKinds.get(kindId)
+        if (!kind) continue
+        const parsed = kind.schema.safeParse(entry.config ?? {})
+        if (parsed.success) configs[kindId] = parsed.data as Record<string, unknown>
+      }
+      let feishuBot: FeishuBot | undefined
+      if (configs.feishu) {
+        const cached = this.projectFeishuBots.get(project.id)
+        if (cached) feishuBot = cached
+        else {
+          try { feishuBot = await this.resolveFeishuForSettings(settings) } catch { feishuBot = undefined }
+          if (feishuBot) this.projectFeishuBots.set(project.id, feishuBot)
+        }
+      } else {
+        this.projectFeishuBots.delete(project.id)
+      }
+      const loaded = this.cells.has(project.id)
+      result.push({
+        id: project.id, status: project.status, loaded,
+        ...(this.hibernated.has(project.id) && !loaded ? { hibernated: true } : {}),
+        configs,
+        ...(feishuBot ? { feishuBot } : {}),
+      })
+    }
+    return result
   }
 
   /** Returns one active or paused project cell's stable SourceContext, loading the cell when needed. */
@@ -915,6 +1161,22 @@ export class HostRuntime extends Service implements SourceHost {
   /** Stored default direct-message project for a resolved Feishu bot key, when configured. */
   feishuDefault(botKey: string): string | undefined {
     return this.bindingsStore?.feishuDefault(botKey)
+  }
+
+  /** Every stored Feishu direct-message default project keyed by resolved bot key. */
+  feishuDefaults(): Record<string, string> {
+    return this.bindingsStore?.feishuDefaults() ?? {}
+  }
+
+  /** Sets or clears the default project receiving direct messages for one resolved Feishu bot key. */
+  setFeishuDefault(botKey: string, projectId: string | undefined): { botKey: string; projectId: string | null; defaults: Record<string, string> } {
+    if (!this.initialized) throw new Error('HostRuntime is not ready')
+    if (projectId !== undefined) {
+      const record = this.registryStore?.get(projectId)
+      if (!record || record.status === 'archived') throw new Error(`Unknown project or archived: ${projectId}`)
+    }
+    this.entryBindings.setFeishuDefault(botKey, projectId)
+    return { botKey: botKey.trim(), projectId: projectId ?? null, defaults: this.feishuDefaults() }
   }
 
   /** Host-level and per-project diagnostics with isolated host-file and per-project checks and redacted paths/details. */

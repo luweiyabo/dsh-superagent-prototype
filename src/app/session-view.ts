@@ -1,14 +1,14 @@
 /** Read projections and safe opening boundaries for the main Session and per-ticket worker Sessions. */
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { Ticket } from '../core/index.ts'
-import { isManagedSession, ticketOfSession, workerSessionId } from './session-ids.ts'
-import type { Key } from '../kv.ts'
+import { isManagedSession, ticketOfSession, workerSessionId, type SessionRole } from './session-ids.ts'
+import { KV, type Key } from '../kv.ts'
 import { transcriptEntry } from './context.ts'
 
-/** One row shown in the Session view: the main Session or a ticket's worker Session. */
+/** One row shown in the Session view: the main Session, a ticket's worker Session, or an entry project chat Session. */
 export interface SessionSummary {
   id: string
-  role: 'master' | 'worker'
+  role: 'master' | 'worker' | 'entry'
   ticketId?: string
   state: 'running' | 'idle' | 'unknown' | 'ended'
   model?: string
@@ -31,7 +31,7 @@ export interface TranscriptMessage {
 export interface TranscriptView {
   sessionId: string
   ticketId?: string
-  role: 'master' | 'worker'
+  role: 'master' | 'worker' | 'entry'
   messages: TranscriptMessage[]
   truncated?: boolean
 }
@@ -105,6 +105,15 @@ export interface SessionGovernorLike {
   session(): Partial<LogicalMaster> | undefined
 }
 
+/** Project-scoped Session identity resolution backed by persisted logical-to-actual ID mappings. */
+export interface SessionIdentityResolver {
+  resolve(sessionId: string): string
+  sessionIdForTicket(ticketId: string): string
+  ticketForSession(sessionId: string): string | undefined
+  isManaged(sessionId: string): boolean
+  roleOf(sessionId: string): SessionRole | undefined
+}
+
 /** Constructor options for SessionViewService. */
 export interface SessionViewOptions {
   store: SessionViewStore
@@ -115,6 +124,8 @@ export interface SessionViewOptions {
   knownSessionIds?: (id: string) => boolean
   /** Project namespace for worker Session IDs; omitted means the legacy default project. */
   projectId?: string
+  /** Optional resolver for DSH-remapped and entry Session IDs persisted by the cell. */
+  resolver?: SessionIdentityResolver
 }
 
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error)
@@ -195,6 +206,7 @@ export class SessionViewService {
   private readonly knownSessionIds?: (id: string) => boolean
   private readonly projectId: string
   private readonly now: () => string
+  private readonly resolver?: SessionIdentityResolver
 
   constructor(options: SessionViewOptions) {
     this.store = options.store
@@ -204,6 +216,26 @@ export class SessionViewService {
     this.knownSessionIds = options.knownSessionIds
     this.projectId = options.projectId ?? 'default'
     this.now = options.now ?? (() => new Date().toISOString())
+    this.resolver = options.resolver
+  }
+
+  private resolveId(sessionId: string): string { return this.resolver?.resolve(sessionId) ?? sessionId }
+  private workerIdForTicket(ticketId: string): string {
+    return this.resolver?.sessionIdForTicket(ticketId) ?? workerSessionId(ticketId, this.projectId)
+  }
+  private ticketOf(sessionId: string): string | undefined {
+    return this.resolver?.ticketForSession(sessionId) ?? ticketOfSession(sessionId, this.projectId)
+  }
+  private roleOf(sessionId: string): SessionRole | undefined { return this.resolver?.roleOf(sessionId) }
+  private managed(sessionId: string): boolean {
+    return this.resolver?.isManaged(sessionId) ?? isManagedSession(sessionId, this.projectId)
+  }
+  private entryIds(): string[] {
+    const state = this.store.get<{ entries?: string[]; roles?: Record<string, SessionRole> }>(KV.dsh.sessions)
+    if (!state) return []
+    const ids = new Set<string>(state.entries ?? [])
+    for (const [id, role] of Object.entries(state.roles ?? {})) if (role === 'entry') ids.add(id)
+    return [...ids]
   }
 
   /** Returns the governor's logical/physical main Session identity, or `masterId` for both when no governor exists. */
@@ -218,9 +250,24 @@ export class SessionViewService {
     }
   }
 
-  /** Synchronous Session list: the main Session first, then one worker Session per stored ticket. */
+  /** Synchronous Session list: the main Session first, one worker Session per stored ticket, then entry Sessions. */
   sessions(): SessionSummary[] {
-    return [this.masterSummary(), ...this.store.tickets.list().map(ticket => this.workerSummary(ticket))]
+    const summaries = [this.masterSummary(), ...this.store.tickets.list().map(ticket => this.workerSummary(ticket))]
+    const master = this.resolveLogicalMaster()
+    const seen = new Set([...summaries.map(summary => summary.id), this.masterId, master.logicalMasterId, master.physicalSessionId])
+    for (const id of this.entryIds()) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      const agent = this.getAgent(id)
+      summaries.push({
+        id, role: 'entry', state: agentState(agent),
+        ...(agentModel(agent) ? { model: agentModel(agent)! } : {}),
+        ...(agentLastActivity(agent) ? { lastActivityAt: agentLastActivity(agent)! } : {}),
+        ...(agentDirectory(agent) ? { directory: agentDirectory(agent)! } : {}),
+        sessionAvailable: !!agent,
+      })
+    }
+    return summaries
   }
 
   /** Async Session list that checks `resolveAgent` for entries not currently loaded in `ctx.agents`. */
@@ -238,14 +285,18 @@ export class SessionViewService {
    * Reads a bounded transcript through Session persistence, omitting stream chunks, usage records, and reasoning blocks.
    * @throws When persistence is unavailable, the Session cannot be opened, or reading fails.
    */
-  async transcript(sessionId: string, options: { limit?: number } = {}): Promise<TranscriptView> {
+  async transcript(requestedId: string, options: { limit?: number } = {}): Promise<TranscriptView> {
+    const sessionId = this.resolveId(requestedId)
     const master = this.resolveLogicalMaster()
-    const isMaster = sessionId === this.masterId || sessionId === master.logicalMasterId || sessionId === master.physicalSessionId
-    if (!isMaster && !isManagedSession(sessionId, this.projectId)) throw new Error(`Session is not managed by dsh-superagent: ${sessionId}`)
+    const masterIds = [this.masterId, master.logicalMasterId, master.physicalSessionId]
+    const isMaster = masterIds.includes(requestedId) || masterIds.includes(sessionId)
+    if (!isMaster && !this.managed(sessionId) && !this.managed(requestedId)) throw new Error(`Session is not managed by dsh-superagent: ${requestedId}`)
+    const roleHint = this.roleOf(sessionId)
+    const isEntry = !isMaster && (roleHint === 'entry' || this.entryIds().includes(sessionId))
+    const ticketId = isMaster || isEntry ? undefined : this.ticketOf(sessionId)
+    const role: SessionSummary['role'] = isMaster || roleHint === 'primary' || roleHint === 'fallback' ? 'master' : isEntry ? 'entry' : 'worker'
     const persistence = this.ctx.sessionPersistence
     if (!persistence) throw new Error('Session persistence is not available')
-    const ticketId = isMaster ? undefined : ticketOfSession(sessionId, this.projectId)
-    const role: SessionSummary['role'] = isMaster ? 'master' : 'worker'
     const limit = options.limit === undefined ? 200 : Math.max(0, Math.floor(options.limit))
     await persistence.flush()
     let handle: SessionPersistenceHandleLike
@@ -289,11 +340,13 @@ export class SessionViewService {
    * Checks whether a Session is known to the catalog, live agents, or the Session controller. Unknown or unlisted
    * Sessions fall back to a read-only transcript instead of opening a DSH user Session.
    */
-  async open(sessionId: string): Promise<OpenSessionResult> {
+  async open(requestedId: string): Promise<OpenSessionResult> {
+    const sessionId = this.resolveId(requestedId)
     const master = this.resolveLogicalMaster()
-    const managed = sessionId === this.masterId || sessionId === master.logicalMasterId
-      || sessionId === master.physicalSessionId || isManagedSession(sessionId, this.projectId)
-    if (!managed) throw new Error(`Session is not managed by dsh-superagent: ${sessionId}`)
+    const masterIds = [this.masterId, master.logicalMasterId, master.physicalSessionId]
+    const managed = masterIds.includes(requestedId) || masterIds.includes(sessionId)
+      || this.managed(sessionId) || this.managed(requestedId)
+    if (!managed) throw new Error(`Session is not managed by dsh-superagent: ${requestedId}`)
     const known = this.knownSessionIds
       ? this.knownSessionIds(sessionId)
       : !!this.getAgent(sessionId) || !!(await this.resolveAgent(sessionId))
@@ -326,7 +379,7 @@ export class SessionViewService {
   }
 
   private workerSummary(ticket: Ticket): SessionSummary {
-    const id = workerSessionId(ticket.id, this.projectId)
+    const id = this.workerIdForTicket(ticket.id)
     const agent = this.getAgent(id)
     const state = ticket.ended ? 'ended' : agentState(agent)
     const execution = ticket.execution as { model?: unknown } | undefined

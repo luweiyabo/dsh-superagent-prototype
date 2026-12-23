@@ -1,15 +1,20 @@
 /** DSH project chat entry, lease-fenced brain, automatic fallback, held replies, and project main Session reopening. */
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { realpathSync } from 'node:fs'
+import { realpathSync, rmSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OutboundMessage, Trigger } from '../src/core/index.ts'
 import { ContextGovernor, type ContextKV } from '../src/app/context-governance.ts'
 import { PROJECT_PRESET } from '../src/app/dsh-sessions.ts'
+import { SecurityService } from '../src/app/security.ts'
 import { projectOfSession, roleOfSession } from '../src/app/session-ids.ts'
 import { ROUTER_PRESET } from '../src/app/sessions.ts'
+import { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
+import { SettingsSchema } from '../src/policy.ts'
 import { startHostRuntime, type HostRuntimeHost } from './fixtures/host.ts'
 
+// Host, session creation and probe subprocesses can exceed 5s under a parallel full-suite run.
+vi.setConfig({ testTimeout: 15_000 })
 const NOW = '2026-02-03T04:05:06.000Z'
 
 function manual(id: string, text = 'background'): Trigger {
@@ -345,6 +350,169 @@ describe('DSH project chat entry', () => {
     expect(host.host.entryBindings.find('dsh-session', 'session-actual-fallback')).toBe(project.id)
   })
 
+  it('loads a project cell whose initialization creates a Session through the serial agent/created dispatch', async () => {
+    let host: HostRuntimeHost | undefined
+    let project: ReturnType<HostRuntimeHost['registry']['create']> | undefined
+    let created = false
+    h = await startHostRuntime({ probe: async argv => {
+      const command = argv.join(' ')
+      if (!created && host && project?.rootPath) {
+        created = true
+        await host.controller.create({ sessionId: 'session-during-load', cwd: project.rootPath, agentPreset: PROJECT_PRESET })
+      }
+      if (command.includes('api user')) return '{"login":"agent-bot","id":7}'
+      if (command.includes('repos/')) return JSON.stringify({ name: 'acme/widgets', push: true })
+      return ''
+    } })
+    host = h
+    project = host.registry.create({ name: 'Load Deadlock', rootPath: host.dir('load-deadlock'), repository: 'acme/widgets' })
+    const seeded = new Store(`${host.registry.stateDirOf(project.id)}/orchestrator.sqlite`)
+    try {
+      const current = seeded.settings()
+      seeded.saveSettings(SettingsSchema.parse({ ...current, sources: { ...current.sources,
+        github: { enabled: true, config: { cli: '/bin/true' } } } }))
+    } finally { seeded.close() }
+    const cell = await host.host.ensureCell(project.id)
+    expect(cell.project.id).toBe(project.id)
+    expect(host.agents.has('session-during-load')).toBe(true)
+    await vi.waitFor(() => expect(host!.tools.get('session-during-load')?.has('orchestrator_request')).toBe(true))
+  })
+
+  it('keeps a removed DSH operator filtered after HostRuntime restart without a new bootstrap audit', async () => {
+    const first = await startHostRuntime({ keepDirectory: true })
+    const directory = first.directory
+    let projectId = ''
+    let auditCount = 0
+    try {
+      projectId = first.registry.create({ name: 'Restart Operator', rootPath: first.dir('restart-operator') }).id
+      const cell = await first.host.ensureCell(projectId)
+      const settings = cell.store.settings()
+      const dsh = settings.policy.sources.dsh ?? { allowed: [], admission: {} }
+      await cell.settings.save('policy', {
+        ...settings.policy,
+        sources: { ...settings.policy.sources, dsh: { ...dsh, allowed: dsh.allowed.filter(entry => entry.id !== 'local-operator') } },
+      }, cell.store.blockRevision('policy'), 'panel')
+      auditCount = new SecurityService({ kv: cell.store }).events({ action: 'dsh.bootstrap' }).length
+      expect(auditCount).toBe(1)
+    } finally {
+      await first.stop()
+    }
+    const second = await startHostRuntime({ directory, keepDirectory: true })
+    h = second
+    try {
+      const cell = await second.host.ensureCell(projectId)
+      expect(cell.store.settings().policy.sources.dsh?.allowed.some(entry => entry.id === 'local-operator')).toBe(false)
+      expect(new SecurityService({ kv: cell.store }).events({ action: 'dsh.bootstrap' })).toHaveLength(auditCount)
+      const primary = await second.host.ensurePrimarySession(projectId)
+      await second.userMessage(primary.sessionId, 'm1', 'revoked after restart')
+      const request = await second.runTool(primary.sessionId, 'orchestrator_request', {}) as { trigger_id: string }
+      await cell.idle()
+      const threadKey = `dsh:${primary.sessionId}`
+      expect(cell.store.decisions.byThread(threadKey)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'ignore', reason: expect.arrayContaining([expect.objectContaining({ code: 'not_a_member', triggerId: request.trigger_id })]) }),
+      ]))
+    } finally {
+      await second.stop()
+      h = undefined
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 15_000)
+
+  it('completes a brain handoff while an old-brain tool call is in flight without deadlock or duplicate decisions', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'Handoff Race', rootPath: host.dir('handoff-race') })
+    const cell = await host.host.ensureCell(project.id)
+    allowManual(cell)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    host.receiveInCell(project.id, manual('race-1', 'work'))
+    await cell.idle()
+    const oldAgent = host.agents.get(primary.sessionId)!
+    oldAgent.status = 'running'
+    let settleTool!: () => void
+    const toolSettled = new Promise<void>(resolve => { settleTool = resolve })
+    // A real turn waits on its in-flight tool execute to settle before going idle.
+    oldAgent.whenIdle = () => toolSettled
+    const handoff = host.host.ensureFallback(project.id)
+    const stale = host.runTool(primary.sessionId, 'orchestrator_route', {
+      decisions: [{ kind: 'ignore', trigger_id: 'race-1', reason: 'old brain' }],
+    })
+    stale.then(() => settleTool(), () => settleTool())
+    await expect(stale).rejects.toThrow(/stale|not the active brain|aborted/i)
+    const fallback = await handoff
+    expect(cell.masterId).toBe(fallback)
+    expect(cell.store.decisions.byThread('manual:race-1')).toEqual([])
+    const decided = await host.runTool(fallback, 'orchestrator_route', {
+      decisions: [{ kind: 'ignore', trigger_id: 'race-1', reason: 'new brain' }],
+    }) as { results: { decision?: string }[] }
+    expect(decided.results[0]).toMatchObject({ decision: 'ignore' })
+    expect(cell.store.decisions.byThread('manual:race-1')).toHaveLength(1)
+  }, 10_000)
+
+  it('aborts a queued leased tool call promptly and serializes concurrent brain handoffs', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'Handoff Serial', rootPath: host.dir('handoff-serial') })
+    const cell = await host.host.ensureCell(project.id)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    const gate = Promise.withResolvers<void>()
+    const first = host.host.projectSessions.runWithLease(primary.sessionId, async () => { await gate.promise; return 'first' })
+    const controller = new AbortController()
+    const waiting = host.host.projectSessions.runWithLease(primary.sessionId, () => 'second', controller.signal)
+    controller.abort()
+    await expect(waiting).rejects.toThrow(/aborted/i)
+    gate.resolve()
+    await expect(first).resolves.toBe('first')
+
+    const fallback = await host.host.ensureFallback(project.id)
+    const reopened = await host.host.ensurePrimarySession(project.id)
+    expect(reopened.sessionId).toBe(primary.sessionId)
+    const [nextFallback, nextPrimary] = await Promise.all([
+      host.host.ensureFallback(project.id),
+      host.host.ensurePrimarySession(project.id),
+    ])
+    expect(nextFallback).toBe(fallback)
+    expect(nextPrimary.sessionId).toBe(primary.sessionId)
+    const lease = host.host.projectSessions.lease(project.id)!
+    expect(lease.activeSessionId).toBe(cell.masterId)
+    expect(cell.contextGovernor.session().physicalSessionId).toBe(lease.activeSessionId)
+  }, 10_000)
+
+  it('does not eagerly create a hidden primary Session and rejects legacy rollover on project cells', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'No Hidden', rootPath: host.dir('no-hidden') })
+    const cell = await host.host.ensureCell(project.id)
+    expect(host.agents.size).toBe(0)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    const lease = host.host.projectSessions.lease(project.id)!
+    const session = cell.contextGovernor.session()
+    await expect(cell.rolloverMasterSession()).rejects.toThrow(/brain lease|project cell/i)
+    expect(host.host.projectSessions.lease(project.id)).toEqual(lease)
+    expect(cell.contextGovernor.session()).toEqual(session)
+    expect(host.agents.has(cell.logicalMasterId)).toBe(false)
+    expect(cell.masterId).toBe(primary.sessionId)
+    expect(host.agents.has(primary.sessionId)).toBe(true)
+  })
+
+  it('keeps ROUTER_PRESET on a legacy hidden default main Session while the visible primary keeps PROJECT_PRESET', async () => {
+    h = await startHostRuntime()
+    const host = h
+    host.registry.create({ id: 'default', name: 'Default Mixed', rootPath: host.dir('default-mixed') })
+    const cell = await host.host.ensureCell('default')
+    const legacyId = cell.logicalMasterId
+    await host.controller.create({ sessionId: legacyId, cwd: host.registry.stateDirOf('default'), agentPreset: ROUTER_PRESET })
+    expect(cell.sessions.sessionRole(legacyId)).toBe('primary')
+    host.agentPresets.select.mockClear()
+    host.ctx.emit('agent-preset/selected', legacyId, 'standard')
+    await vi.waitFor(() => expect(host.agentPresets.select).toHaveBeenCalledWith(host.agents.get(legacyId), ROUTER_PRESET))
+    host.agentPresets.select.mockClear()
+    const primary = await host.host.ensurePrimarySession('default')
+    expect(host.workspaceRegistry.archivedSessionIds).toContain(legacyId)
+    host.ctx.emit('agent-preset/selected', primary.sessionId, 'standard')
+    await vi.waitFor(() => expect(host.agentPresets.select).toHaveBeenCalledWith(host.agents.get(primary.sessionId), PROJECT_PRESET))
+  })
+
   it('exposes the open-main-session project action, opening or returning the primary Session', async () => {
     h = await startHostRuntime()
     const host = h
@@ -398,6 +566,7 @@ describe('ProjectSessionManager and ContextGovernor', () => {
     expect(cell.sessions.sessionRole('ghost')).toBeUndefined()
 
     await host.controller.create({ sessionId: 'session-seed-fail', cwd: project.rootPath, agentPreset: PROJECT_PRESET })
+    const sessionsBeforeSeed = structuredClone(cell.store.get(KV.dsh.sessions))
     const prompt = vi.spyOn(cell.sessions, 'prompt').mockRejectedValueOnce(new Error('seed prompt failed'))
     await expect(host.host.projectSessions.handoff(project.id, { sessionId: 'session-seed-fail', role: 'fallback' }))
       .rejects.toThrow('seed prompt failed')
@@ -405,9 +574,13 @@ describe('ProjectSessionManager and ContextGovernor', () => {
     expect(host.host.projectSessions.lease(project.id)).toEqual(leaseBefore)
     expect(cell.masterId).toBe(primary.sessionId)
     expect(cell.contextGovernor.session().physicalSessionId).toBe(primary.sessionId)
-    expect(cell.store.get(KV.dsh.sessions)).toEqual(sessionsBefore)
-    expect(host.host.projectSessions.sessionRole('session-seed-fail')).toBeUndefined()
-    expect(cell.sessions.sessionRole('session-seed-fail')).toBeUndefined()
+    expect(cell.store.get(KV.dsh.sessions)).toEqual(sessionsBeforeSeed)
+    expect(host.host.projectSessions.sessionRole('session-seed-fail')).toBe('entry')
+    expect(cell.sessions.sessionRole('session-seed-fail')).toBe('entry')
+    // The failed target is re-decorated back to its entry role and keeps no fallback/main brain tools.
+    expect(host.tools.get('session-seed-fail')?.has('orchestrator_route')).not.toBe(true)
+    expect(host.tools.get('session-seed-fail')?.has('orchestrator_reply')).not.toBe(true)
+    expect(host.tools.get('session-seed-fail')?.has('orchestrator_request')).toBe(true)
   })
 
   it('keeps the logical master identity stable across primary to fallback and back handoffs', async () => {

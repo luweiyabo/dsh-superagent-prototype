@@ -7,6 +7,7 @@ import { delimiter, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Trigger } from '../src/core/index.ts'
 import { HostRuntime } from '../src/app/host.ts'
+import { ProjectEnvironmentStore } from '../src/app/project-env.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
@@ -16,6 +17,8 @@ import { githubKind } from '../src/sources/github.ts'
 import { testMachine } from './fixtures/deployment.ts'
 import { startHostRuntime, startRuntime, type HostRuntimeHost } from './fixtures/host.ts'
 
+// Host/worker scheduling assertions can exceed 5s under a parallel full-suite run.
+vi.setConfig({ testTimeout: 15_000 })
 const NOW = '2026-01-01T00:00:00.000Z'
 
 function manual(id: string, text: string): Trigger {
@@ -100,15 +103,18 @@ describe('HostRuntime project cells', () => {
     expect(cell.sessions).toBeDefined()
     expect(cell.executor).toBeDefined()
     expect(cell.effects).toBeDefined()
-    expect(h.sessionHeaders.get(cell.masterId)).toMatchObject({
-      cwd: h.registry.stateDirOf(project.id), agentPreset: ROUTER_PRESET,
-    })
+    // Cell startup keeps the physical brain lazy: no hidden primary Session is created before work arrives.
+    expect(h.agents.size).toBe(0)
+    expect(h.agents.has(cell.masterId)).toBe(false)
     const settings = cell.store.settings()
     cell.store.saveSettings({ ...settings, policy: { ...settings.policy,
       sources: { ...settings.policy.sources, manual: { allowed: [{ id: 'alice' }], admission: {} } } } })
     cell.receive(manual('local-1', '整理本周笔记'))
     await cell.idle()
     expect(cell.store.triggers.get('local-1')).toBeTruthy()
+    expect(h.sessionHeaders.get(cell.masterId)).toMatchObject({
+      cwd: h.registry.stateDirOf(project.id), agentPreset: ROUTER_PRESET,
+    })
     const routed = await h.runTool(cell.masterId, 'orchestrator_route', {
       decisions: [{ kind: 'accept', trigger_id: 'local-1', title: '整理笔记', worktree_name: 'study-notes', acknowledgement: '好的' }],
     }) as { results: { ticket?: { ticket_id: string } }[] }
@@ -149,6 +155,67 @@ describe('HostRuntime project cells', () => {
     await cell.idle()
     expect(routed.results[0]?.ticket?.ticket_id).toBeTruthy()
   })
+
+  it('rejects restore when an archived project execution root overlaps an active project and stays archived', async () => {
+    h = await startHostRuntime()
+    const active = h.registry.create({ name: 'Active Overlap', rootPath: h.dir('active-overlap') })
+    await h.host.ensureCell(active.id)
+    const archived = h.registry.create({ name: 'Archived Overlap', rootPath: h.dir('archived-overlap') })
+    await h.host.ensureCell(archived.id)
+    await h.host.projectAction(archived.id, 'archive')
+    const seeded = new Store(join(h.registry.stateDirOf(archived.id), 'orchestrator.sqlite'))
+    try {
+      const current = seeded.settings()
+      seeded.saveSettings(SettingsSchema.parse({ ...current,
+        executor: { ...current.executor, directory: join(active.rootPath!, 'overlap-work') } }))
+    } finally { seeded.close() }
+    await expect(h.host.projectAction(archived.id, 'restore')).rejects.toThrow(/overlap|cannot restore/i)
+    expect(h.registry.get(archived.id)?.status).toBe('archived')
+    expect(h.host.cell(archived.id)).toBeUndefined()
+    expect(h.host.entryBindings.list().filter(binding => binding.projectId === archived.id)).toEqual([])
+    expect(existsSync(join(h.registry.stateDirOf(archived.id), 'env.json'))).toBe(false)
+  })
+
+  it('rolls a failed restore bootstrap back to archived and releases claimed bindings', async () => {
+    h = await startHostRuntime()
+    const project = h.registry.create({ name: 'Restore Fail', rootPath: h.dir('restore-fail'), repository: 'acme/restore-fail' })
+    await h.host.ensureCell(project.id)
+    await h.host.projectAction(project.id, 'archive')
+    expect(h.host.entryBindings.find('github-repo', 'acme/restore-fail')).toBeUndefined()
+    const environments = (h.host as unknown as { environments: ProjectEnvironmentStore }).environments
+    const write = vi.spyOn(environments, 'write').mockRejectedValueOnce(new Error('env write failed'))
+    await expect(h.host.projectAction(project.id, 'restore')).rejects.toThrow(/cannot restore.*env write failed/i)
+    write.mockRestore()
+    expect(h.registry.get(project.id)?.status).toBe('archived')
+    expect(h.host.cell(project.id)).toBeUndefined()
+    expect(h.host.entryBindings.find('github-repo', 'acme/restore-fail')).toBeUndefined()
+    expect(existsSync(join(h.registry.stateDirOf(project.id), 'env.json'))).toBe(false)
+    const restored = await h.host.projectAction(project.id, 'restore')
+    expect(restored.status).toBe('paused')
+    expect(h.host.entryBindings.find('github-repo', 'acme/restore-fail')).toBe(project.id)
+    expect(existsSync(join(h.registry.stateDirOf(project.id), 'env.json'))).toBe(true)
+  })
+
+  it('reconciles and removes stale archived project environment entries at startup', async () => {
+    const first = await startHostRuntime({ keepDirectory: true })
+    const directory = first.directory
+    const project = first.registry.create({ name: 'Archived Env', rootPath: first.dir('archived-env') })
+    await first.host.ensureCell(project.id)
+    expect(existsSync(join(first.registry.stateDirOf(project.id), 'env.json'))).toBe(true)
+    // Simulate a pre-fix archived registry record whose environment entry was never removed.
+    first.registry.action(project.id, 'archive')
+    await first.stop()
+    const second = await startHostRuntime({ directory, keepDirectory: true })
+    h = second
+    try {
+      expect(existsSync(join(second.registry.stateDirOf(project.id), 'env.json'))).toBe(false)
+      expect(new ProjectEnvironmentStore({ hostStateDir: directory }).list().map(entry => entry.projectId)).not.toContain(project.id)
+    } finally {
+      await second.stop()
+      h = undefined
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 15_000)
 
   it('refuses ensureCell for archived projects and restores them paused without auto-loading', async () => {
     h = await startHostRuntime()
@@ -219,6 +286,7 @@ describe('HostRuntime project cells', () => {
     first.receive(manual('persist', 'keep me'))
     await first.idle()
     const masterId = first.masterId
+    for (const agent of h.agents.values()) agent.status = 'idle'
     await h.host.unloadCell(project.id)
     expect(h.host.cell(project.id)).toBeUndefined()
     expect(existsSync(join(h.registry.stateDirOf(project.id), 'orchestrator.sqlite'))).toBe(true)
@@ -504,7 +572,10 @@ describe('HostRuntime project cells', () => {
     h = await startHostRuntime()
     const project = h.registry.create({ name: 'Primary Reload', rootPath: h.dir('primary-reload') })
     const cell = await h.host.ensureCell(project.id)
-    const masterId = cell.masterId
+    const primary = await h.host.ensurePrimarySession(project.id)
+    await cell.idle()
+    const masterId = primary.sessionId
+    idleAgent(h, masterId)
     expect(cell.hasActiveWork()).toBe(false)
     expect(h.tools.get(masterId)?.has('orchestrator_route')).toBe(true)
     await h.host.unloadCell(project.id)
@@ -516,6 +587,7 @@ describe('HostRuntime project cells', () => {
     await vi.waitFor(() => expect(h!.tools.get(masterId)?.has('orchestrator_route')).toBe(true))
     expect(h.host.cell(project.id)!.sessions.sessionRole(masterId)).toBe('primary')
 
+    idleAgent(h, masterId)
     await h.host.unloadCell(project.id)
     h.emitSessionCreated(masterId)
     await vi.waitFor(() => expect(h!.host.cell(project.id)).toBeDefined())
@@ -559,12 +631,16 @@ describe('HostRuntime project cells', () => {
     // Active master turn.
     const p1 = h.registry.create({ name: 'Guard Turn', rootPath: h.dir('guard-turn') })
     const c1 = await h.host.ensureCell(p1.id)
+    await h.host.ensurePrimarySession(p1.id)
+    await c1.idle()
+    idleAgent(h, c1.masterId)
     expect(c1.hasActiveWork()).toBe(false)
     h.agents.get(c1.masterId)!.status = 'running'
     expect(c1.hasActiveWork()).toBe(true)
     await expect(h.host.unloadCell(p1.id)).rejects.toThrow(/active work remains/i)
     expect(h.host.cell(p1.id)).toBe(c1)
     idleAgent(h, c1.masterId)
+    await c1.idle()
     await h.host.unloadCell(p1.id)
     expect(h.host.cell(p1.id)).toBeUndefined()
 

@@ -146,6 +146,9 @@ export interface HostApi {
   'DELETE projects/:id': { response: { removed: ProjectRecord } }
   'POST projects/:id/action': { body: { action: 'pause' | 'resume' | 'archive' | 'restore' | 'open-main-session' };
     response: { project: ProjectRecord; sessionId?: string; created?: boolean } }
+  'GET feishu/defaults': { response: { defaults: Record<string, string> } }
+  'PUT feishu/defaults/:botKey': { body: { projectId: string | null };
+    response: { botKey: string; projectId: string | null; defaults: Record<string, string> } }
   'GET metrics/quota': { response: HostConfig }
   'PUT metrics/quota': { body: HostQuotaPatch; response: HostConfig }
   'GET metrics/aggregate': { response: HostMetrics }

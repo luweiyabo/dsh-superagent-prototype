@@ -24,6 +24,7 @@ describe('EntryBindingStore', () => {
     expect(() => store.claim('b', [{ kind: 'feishu-wildcard', key: 'cli_1' }])).toThrow('conflict')
     store.setFeishuDefault('cli_1', 'a')
     expect(store.feishuDefault('cli_1')).toBe('a')
+    expect(store.feishuDefaults()).toEqual({ cli_1: 'a' })
     store.releaseProject('a')
     expect(store.find('feishu-chat', 'cli_1:oc_a')).toBeUndefined()
     expect(store.find('github-repo', 'acme/widgets')).toBeUndefined()

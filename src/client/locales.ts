@@ -104,6 +104,7 @@ const TEXT = {
   projectSelector: ['当前项目', 'Current project'],
   projectName: ['项目名称', 'Project name'],
   projectRootPath: ['项目目录', 'Project root path'],
+  projectRepository: ['GitHub 仓库（可选）', 'GitHub repository (optional)'],
   projectCreate: ['新建项目', 'Create project'],
   projectSelect: ['切换', 'Switch'],
   projectPause: ['暂停', 'Pause'],

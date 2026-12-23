@@ -41,6 +41,7 @@ const HostQuotaBodySchema = z.object({
 
 const HostBackupBodySchema = z.object({ label: z.string().trim().min(1).max(120).optional() }).strict()
 const HostRestoreBodySchema = z.object({ dryRun: z.boolean().optional() }).strict()
+const FeishuDefaultBodySchema = z.object({ projectId: z.string().trim().min(1).nullable() }).strict()
 
 const WorkspaceQuotaSchema = z.object({
   maxWorkers: z.number().int().min(1).max(64).optional(),
@@ -102,15 +103,6 @@ function requireProject(host: HostRuntime, id: string): ProjectRecord {
   return record
 }
 
-/** Validates a project's repository binding for the registry before a patch; existing non-repository bindings are preserved. */
-function validateRepositoryBinding(host: HostRuntime, id: string, repository: string | undefined): void {
-  const existing = host.entryBindings.list().filter(binding => binding.projectId === id && binding.kind !== 'github-repo')
-    .map(binding => ({ kind: binding.kind, key: binding.key }))
-  const desired = repository?.trim().toLowerCase()
-  const next = desired ? [...existing, { kind: 'github-repo' as const, key: desired }] : existing
-  host.entryBindings.validate(id, next)
-}
-
 function emptyState(host: HostRuntime): StateView {
   const machine = { ...host.hostMachine, stateDir: host.registry.stateDir }
   return {
@@ -162,20 +154,8 @@ function hostRoutes(host: HostRuntime): HostRouteTable {
     'GET projects': () => redactValue({ items: host.registry.list() }),
     'POST projects': async ({ body }) => {
       const input = ProjectCreateBodySchema.parse(await body())
-      let created: ProjectRecord | undefined
-      try {
-        created = registry(() => host.registry.create(input))
-        await registryAsync(() => host.bootstrapProject(created!.id))
-        return redactValue(created!)
-      } catch (error) {
-        if (created) {
-          try {
-            await host.projectAction(created.id, 'archive')
-            host.registry.remove(created.id)
-          } catch { /* Preserve the original bootstrap failure. */ }
-        }
-        throw error
-      }
+      const created = await registryAsync(() => host.createProject(input))
+      return redactValue(created)
     },
     'GET projects/:id': ({ params }) => redactValue(requireProject(host, params.id)),
     'PATCH projects/:id': async ({ params, body }) => {
@@ -192,14 +172,7 @@ function hostRoutes(host: HostRuntime): HostRouteTable {
       if ('maxWorkers' in raw) patch.maxWorkers = raw.maxWorkers === null ? undefined : raw.maxWorkers
       if ('weight' in raw) patch.weight = raw.weight === null ? undefined : raw.weight
       if ('metadata' in raw) patch.metadata = raw.metadata === null ? undefined : raw.metadata
-      if ('repository' in raw) registry(() => validateRepositoryBinding(host, id, patch.repository))
-      if ('rootPath' in raw && patch.rootPath !== undefined) registry(() => host.validateProjectPaths(id, { rootPath: patch.rootPath }))
-      const hadCell = host.cell(id) !== undefined
-      const updated = registry(() => host.registry.update(id, patch))
-      if ('rootPath' in raw) await registryAsync(() => host.syncProjectEnvironment(id))
-      if (hadCell && updated.repository !== current.repository) {
-        await registryAsync(() => host.reloadCell(id))
-      }
+      const updated = await registryAsync(() => host.updateProject(id, patch))
       return redactValue(updated)
     },
     'DELETE projects/:id': async ({ params }) => {
@@ -208,8 +181,7 @@ function hostRoutes(host: HostRuntime): HostRouteTable {
       const record = host.registry.get(id)
       if (!record) throw new RouteError(404, `Unknown project: ${id}`)
       if (record.status === 'active') throw new RouteError(409, 'Only paused or archived projects can be removed')
-      await registryAsync(() => host.projectAction(id, 'archive'))
-      registry(() => host.registry.remove(id))
+      await registryAsync(() => host.removeProject(id))
       return redactValue({ removed: record })
     },
     'POST projects/:id/action': async ({ params, body }) => {
@@ -226,6 +198,17 @@ function hostRoutes(host: HostRuntime): HostRouteTable {
       }
       const project = await registryAsync(() => host.projectAction(id, action))
       return redactValue({ project })
+    },
+    'GET feishu/defaults': () => redactValue({ defaults: host.feishuDefaults() }),
+    'PUT feishu/defaults/:botKey': async ({ params, body }) => {
+      const raw = FeishuDefaultBodySchema.parse(await body())
+      try {
+        return redactValue(host.setFeishuDefault(params.botKey, raw.projectId === null ? undefined : raw.projectId))
+      } catch (error) {
+        if (error instanceof BindingConflictError) throw new RouteError(409, error.message)
+        if (error instanceof Error && /^(Invalid |Unknown project|HostRuntime)/.test(error.message)) throw new RouteError(400, error.message)
+        throw error
+      }
     },
     'GET metrics/quota': () => host.hostConfig.get(),
     'PUT metrics/quota': async ({ body }) => {

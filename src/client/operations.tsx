@@ -57,6 +57,7 @@ function ProjectsPanel() {
   const { projects, selectedProjectId, selectProject, reload } = usePanelData()
   const [name, setName] = useState('')
   const [rootPath, setRootPath] = useState('')
+  const [repository, setRepository] = useState('')
   const [busy, setBusy] = useState(false)
   const run = async (work: () => Promise<unknown>) => {
     if (busy) return
@@ -66,8 +67,10 @@ function ProjectsPanel() {
     finally { setBusy(false) }
   }
   const create = () => run(async () => {
-    await call('POST projects', { body: { name: name.trim(), rootPath: rootPath.trim() } })
-    setName(''); setRootPath('')
+    const trimmedRepository = repository.trim()
+    await call('POST projects', { body: { name: name.trim(), rootPath: rootPath.trim(),
+      ...(trimmedRepository ? { repository: trimmedRepository } : {}) } })
+    setName(''); setRootPath(''); setRepository('')
   })
   const action = (id: string, kind: 'pause' | 'resume' | 'archive' | 'restore') =>
     run(() => call('POST projects/:id/action', { id, body: { action: kind } }))
@@ -81,6 +84,8 @@ function ProjectsPanel() {
       <Input aria-label={t('projectName')} value={name} onChange={event => setName(event.target.value)} placeholder={t('projectName')} />
       <Input aria-label={t('projectRootPath')} value={rootPath} onChange={event => setRootPath(event.target.value)}
         placeholder={t('projectRootPath')} />
+      <Input aria-label={t('projectRepository')} value={repository} onChange={event => setRepository(event.target.value)}
+        placeholder={t('projectRepository')} />
       <Button variant="outline" size="sm" disabled={busy || !name.trim() || !rootPath.trim()}
         onClick={() => { void create() }}>{t('projectCreate')}</Button>
     </Row>

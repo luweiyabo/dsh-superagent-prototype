@@ -163,6 +163,11 @@ export class EntryBindingStore {
     return bot ? this.defaults[bot] : undefined
   }
 
+  /** Returns every stored default direct-message project keyed by resolved Feishu bot key. */
+  feishuDefaults(): Record<string, string> {
+    return { ...this.defaults }
+  }
+
   private directMessageProjects(botKey: string): Set<string> {
     return new Set(this.bindings.filter(binding => binding.kind === 'feishu-dm' && binding.key === botKey).map(binding => binding.projectId))
   }

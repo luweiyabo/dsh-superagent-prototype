@@ -963,10 +963,11 @@ export async function archiveWorkerDshSession(ctx: WorkerDshContext | undefined,
 
 /**
  * Removes DSH Workspace registrations whose paths are inside `executionRoot` through the Workspace registry API,
- * archiving their idle Sessions first. It never deletes directories or Session logs; dry-run reports matching ids only.
+ * archiving their idle worker Sessions first (resolved through `options.isWorkerSession` when supplied, so remapped
+ * actual Session IDs are recognized). It never deletes directories or Session logs; dry-run reports matching ids only.
  */
 export async function cleanupWorkerDshWorkspaces(ctx: WorkerDshContext | undefined, executionRoot: string,
-  options: { dryRun?: boolean; projectId?: string } = {}): Promise<string[]> {
+  options: { dryRun?: boolean; projectId?: string; isWorkerSession?: (sessionId: string) => boolean } = {}): Promise<string[]> {
   const registry = ctx?.workspaceRegistry
   if (!registry || typeof registry.list !== 'function') return []
   let workspaces: readonly WorkerDshWorkspace[]
@@ -979,9 +980,12 @@ export async function cleanupWorkerDshWorkspaces(ctx: WorkerDshContext | undefin
   if (options.dryRun) return matching.map(workspace => String(workspace.id))
   if (typeof registry.delete !== 'function') return []
   const removed: string[] = []
+  const isWorker = (sessionId: string): boolean => options.isWorkerSession
+    ? options.isWorkerSession(sessionId)
+    : ticketOfSession(sessionId, options.projectId ?? 'default') !== undefined
   for (const workspace of matching) {
     for (const sessionId of workspace.sessionIds ?? []) {
-      if (ticketOfSession(String(sessionId), options.projectId ?? 'default') !== undefined) await archiveWorkerDshSession(ctx, String(sessionId))
+      if (isWorker(String(sessionId))) await archiveWorkerDshSession(ctx, String(sessionId))
     }
     try {
       const result = await registry.delete(workspace.id)
@@ -993,6 +997,6 @@ export async function cleanupWorkerDshWorkspaces(ctx: WorkerDshContext | undefin
 
 /** Startup/recovery guard that removes worker DSH Workspace registrations under `executionRoot`; dry-run reports only. */
 export async function bootstrapGuard(ctx: WorkerDshContext | undefined, executionRoot: string,
-  options: { dryRun?: boolean; projectId?: string } = {}): Promise<string[]> {
+  options: { dryRun?: boolean; projectId?: string; isWorkerSession?: (sessionId: string) => boolean } = {}): Promise<string[]> {
   return cleanupWorkerDshWorkspaces(ctx, executionRoot, options)
 }

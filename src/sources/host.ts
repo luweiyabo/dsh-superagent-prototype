@@ -1,7 +1,7 @@
 /** Host and context interfaces connecting Source plugins to the application; also imported by the web panel, so it must not import Node-only modules. */
 import type { ChannelRef, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
-import type { Deployment } from '../deployment.ts'
+import type { Deployment, FeishuBot } from '../deployment.ts'
 import type { SourceRegistry } from './registry.ts'
 import type { SourceKind } from './kind.ts'
 import type { SetupProblem } from '../setup.ts'
@@ -21,12 +21,27 @@ export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail:
 export function health(state: Health['state'], code: HealthCode, values: Record<string, string> = {}): Health {
   return { state, detail: fill(HEALTH_TEXT[code], values), code, ...Object.keys(values).length ? { values } : {} }
 }
+/** Lightweight descriptor of one non-archived project for ingress routing, readable without loading its cell. */
+export interface SourceHostIngressProject {
+  id: string
+  status: string
+  /** Whether the project cell is currently loaded. */
+  loaded: boolean
+  /** True when the cell was explicitly unloaded/hibernated and is not currently loaded. */
+  hibernated?: boolean
+  /** Parsed enabled Source configurations by kind, read from stored project settings. */
+  configs: Record<string, Record<string, unknown>>
+  /** Resolved Feishu bot metadata for an enabled Feishu Source, when resolvable. */
+  feishuBot?: FeishuBot
+}
 export interface SourceHost {
   readonly sources: SourceRegistry
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
   /** Multi-project hosts list non-archived projects so plugins can run per-project ingress loops. */
   projects?(): { id: string; status: string }[]
+  /** Lightweight project descriptors for ingress routing without loading project cells. */
+  ingressProjects?(): Promise<SourceHostIngressProject[]>
   /** Returns the context for one project's cell, loading that cell on an active/paused multi-project host. */
   contextFor?(projectId: string, kind: { kind: string; health: readonly string[] }): SourceContext | Promise<SourceContext>
   /** Subscribes to project, settings, and binding changes; returns an unsubscriber. */

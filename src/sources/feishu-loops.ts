@@ -119,7 +119,13 @@ interface FeishuProjectLoop { ctx: SourceContext; controller: AbortController; t
 interface FeishuConsumerLoop {
   cli: string; botId: string; appId: string; controller: AbortController; task: Promise<unknown>; projectIds: string[]
 }
-interface FeishuProjectEntry { status: FeishuBindingProject['status']; ctx: SourceContext; config?: FeishuConfig; bot?: FeishuBot }
+interface FeishuProjectEntry {
+  status: FeishuBindingProject['status']
+  /** Loaded cell context; absent for a hibernated project whose routing metadata is still served from descriptors. */
+  ctx?: SourceContext
+  config?: FeishuConfig
+  bot?: FeishuBot
+}
 
 async function runFeishuProject(ctx: SourceContext, signal: AbortSignal): Promise<unknown> {
   return Promise.allSettled([projectStatusLoop(ctx, signal), backfillLoop(ctx, signal), chatNamesLoop(ctx, signal)])
@@ -218,7 +224,7 @@ export class FeishuIngress {
     const run = this.recompute().catch(error => {
       const detail = `Feishu ingress refresh failed: ${String(error)}`
       for (const entry of this.contexts.values()) {
-        if (!entry.config) continue
+        if (!entry.config || !entry.ctx) continue
         try { entry.ctx.report('feishu', { state: 'error', detail }) } catch { /* Best effort health update. */ }
       }
     }).finally(() => {
@@ -232,18 +238,46 @@ export class FeishuIngress {
   private async recompute(): Promise<void> {
     const projects = (this.host.projects?.() ?? []).filter(project => project.status === 'active' || project.status === 'paused')
     const entries = new Map<string, FeishuProjectEntry>()
-    for (const project of projects) {
-      if (this.stopped) return
-      let ctx: SourceContext
-      try { ctx = await this.host.contextFor!(project.id, FEISHU_KIND) } catch { continue }
-      try { await ctx.ready } catch { continue }
-      if (this.stopped) return
-      let config: FeishuConfig | undefined
-      try { config = enabled(ctx) } catch { config = undefined }
-      let bot: FeishuBot | undefined
-      try { if (config && ctx.configured()) bot = ctx.deployment.feishu } catch { bot = undefined }
-      entries.set(project.id, { status: project.status as FeishuBindingProject['status'], ctx,
-        ...(config ? { config } : {}), ...(bot ? { bot } : {}) })
+    if (typeof this.host.ingressProjects === 'function') {
+      const descriptors = await this.host.ingressProjects()
+      const byId = new Map(descriptors.map(project => [project.id, project]))
+      for (const project of projects) {
+        if (this.stopped) return
+        const descriptor = byId.get(project.id)
+        if (!descriptor) continue
+        const config = descriptor.configs[FEISHU_KIND.kind] as FeishuConfig | undefined
+        if (!config) continue
+        if (descriptor.hibernated && !descriptor.loaded) {
+          // Keep routing metadata and the shared bot consumer alive, but do not reload the hibernated cell here.
+          entries.set(project.id, { status: project.status as FeishuBindingProject['status'], config,
+            ...(descriptor.feishuBot ? { bot: descriptor.feishuBot } : {}) })
+          continue
+        }
+        let ctx: SourceContext
+        try { ctx = await this.host.contextFor!(project.id, FEISHU_KIND) } catch { continue }
+        try { await ctx.ready } catch { continue }
+        if (this.stopped) return
+        let bot: FeishuBot | undefined = descriptor.feishuBot
+        if (!bot) {
+          try { if (ctx.configured()) bot = ctx.deployment.feishu } catch { bot = undefined }
+        }
+        entries.set(project.id, { status: project.status as FeishuBindingProject['status'], ctx, config,
+          ...(bot ? { bot } : {}) })
+      }
+    } else {
+      for (const project of projects) {
+        if (this.stopped) return
+        let ctx: SourceContext
+        try { ctx = await this.host.contextFor!(project.id, FEISHU_KIND) } catch { continue }
+        try { await ctx.ready } catch { continue }
+        if (this.stopped) return
+        let config: FeishuConfig | undefined
+        try { config = enabled(ctx) } catch { config = undefined }
+        let bot: FeishuBot | undefined
+        try { if (config && ctx.configured()) bot = ctx.deployment.feishu } catch { bot = undefined }
+        entries.set(project.id, { status: project.status as FeishuBindingProject['status'], ctx,
+          ...(config ? { config } : {}), ...(bot ? { bot } : {}) })
+      }
     }
     if (this.stopped) return
     this.contexts.clear()
@@ -251,22 +285,23 @@ export class FeishuIngress {
 
     for (const [projectId, loop] of [...this.projectLoops]) {
       const entry = entries.get(projectId)
-      if (!entry?.config || entry.ctx !== loop.ctx || loop.controller.signal.aborted) {
+      if (!entry?.config || !entry.ctx || entry.ctx !== loop.ctx || loop.controller.signal.aborted) {
         loop.controller.abort()
         this.projectLoops.delete(projectId)
-        if (entry && !entry.config) {
+        if (entry?.ctx && !entry.config) {
           try { entry.ctx.report('feishu', health('paused', 'sourceOff')) } catch { /* Best effort health update. */ }
         }
       }
     }
     for (const [projectId, entry] of entries) {
-      if (!entry.config || this.projectLoops.has(projectId)) continue
+      if (!entry.config || !entry.ctx || this.projectLoops.has(projectId)) continue
+      const ctx = entry.ctx
       const controller = new AbortController()
-      const task = runFeishuProject(entry.ctx, controller.signal).catch(error => {
-        try { entry.ctx.report('feishu', { state: 'error', detail: String(error) }) } catch { /* Best effort health update. */ }
+      const task = runFeishuProject(ctx, controller.signal).catch(error => {
+        try { ctx.report('feishu', { state: 'error', detail: String(error) }) } catch { /* Best effort health update. */ }
       })
       this.track(task)
-      this.projectLoops.set(projectId, { ctx: entry.ctx, controller, task })
+      this.projectLoops.set(projectId, { ctx, controller, task })
     }
 
     const bindingProjects: FeishuBindingProject[] = []
@@ -287,7 +322,7 @@ export class FeishuIngress {
     for (const consumer of result.consumers) this.botProjects.set(consumer.botKey, consumer.projectIds)
     if (result.conflicts.length) {
       for (const entry of entries.values()) {
-        if (!entry.config || !entry.bot) continue
+        if (!entry.config || !entry.bot || !entry.ctx) continue
         const conflicts = this.router.conflictsFor(feishuBotKey(entry.bot))
         if (!conflicts.length) continue
         try { entry.ctx.report('feishu', { state: 'error', detail: conflicts.join('; ') }) } catch { /* Best effort health update. */ }
@@ -323,7 +358,7 @@ export class FeishuIngress {
   private reportBot(botKey: string, value: Health): void {
     for (const projectId of this.botProjects.get(botKey) ?? []) {
       const entry = this.contexts.get(projectId)
-      if (!entry || !entry.config) continue
+      if (!entry || !entry.config || !entry.ctx) continue
       try { entry.ctx.report('feishu', value) } catch { /* Best effort health update. */ }
     }
   }

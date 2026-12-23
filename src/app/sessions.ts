@@ -8,7 +8,8 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions } from '../executor/dsh.ts'
-import { projectOfSession, roleOfSession, ticketOfSession, type SessionRole } from './session-ids.ts'
+import { isManagedSession as isManagedSessionId, projectOfSession, roleOfSession, ticketOfSession, workerSessionId,
+  type SessionRole, type StoredSessionMappings } from './session-ids.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -25,7 +26,7 @@ import type { RegisterTool, Tool } from './tools/tool.ts'
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'> & { atomic?: <T>(work: () => T) => T }
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -52,7 +53,13 @@ export interface SessionRoleHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+interface SessionBinding {
+  disposers: (() => void)[]
+  role?: SessionRole
+  scope?: Context
+  skills?: { revision: number; dispose: () => void }
+  subagent?: true
+}
 
 /** The agent presets Executor Sessions, the hidden main/fallback brain, and visible project chat Sessions use. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router',
@@ -156,16 +163,134 @@ export class Sessions implements SessionRoleHost {
   setSessionRole(sessionId: string, role: SessionRole): void { this.roles.set(sessionId, role) }
   /** Clears an explicitly assigned role, falling back to ID inference. */
   clearSessionRole(sessionId: string): void { this.roles.delete(sessionId) }
-  /** Resolves a Session's role within this cell, or undefined when it belongs to another project or is unmanaged. */
+  private storedMappings(): StoredSessionMappings {
+    const stored = this.host.store.get<StoredSessionMappings>(KV.dsh.ids)
+    return stored
+      ? structuredClone(stored)
+      : { aliases: {}, logical: {}, workers: {}, roles: {} }
+  }
+  private saveMappings(mappings: StoredSessionMappings): void {
+    const save = (): void => { this.host.store.set(KV.dsh.ids, mappings) }
+    if (this.host.store.atomic) this.host.store.atomic(save)
+    else save()
+  }
+  private resolveFromMappings(sessionId: string, mappings: StoredSessionMappings): string {
+    let current = sessionId
+    for (let depth = 0; depth < 4; depth++) {
+      const next = mappings.aliases[current]
+      if (!next || next === current) break
+      current = next
+    }
+    return current
+  }
+  private recordMapping(logicalId: string, actualId: string, role?: SessionRole, ticketId?: string): void {
+    if (!logicalId || !actualId) return
+    const mappings = this.storedMappings()
+    let changed = false
+    if (ticketId) {
+      const previous = mappings.workers[ticketId]
+      if (previous && previous !== actualId) {
+        if (mappings.logical[previous] === logicalId) delete mappings.logical[previous]
+        if (mappings.aliases[logicalId] === previous) delete mappings.aliases[logicalId]
+        if (mappings.roles[previous] === 'worker') delete mappings.roles[previous]
+      }
+      if (mappings.workers[ticketId] !== actualId) { mappings.workers[ticketId] = actualId; changed = true }
+    }
+    if (logicalId !== actualId) {
+      if (mappings.aliases[logicalId] !== actualId) { mappings.aliases[logicalId] = actualId; changed = true }
+      if (mappings.logical[actualId] !== logicalId) { mappings.logical[actualId] = logicalId; changed = true }
+    }
+    if (role && mappings.roles[actualId] !== role) { mappings.roles[actualId] = role; changed = true }
+    if (changed) this.saveMappings(mappings)
+  }
+  /** Records a logical/requested Session ID's mapping to the actual DSH Session ID returned for it. */
+  recordSessionId(logicalId: string, actualId: string, role?: SessionRole): void {
+    this.recordMapping(logicalId, actualId, role)
+  }
+  /** Resolves a logical/requested Session ID to the actual DSH Session ID returned for it, when remapped. */
+  resolveSessionId(sessionId: string): string {
+    return this.resolveFromMappings(sessionId, this.storedMappings())
+  }
+  /** Actual worker Session ID for a ticket, resolving any DSH remapping persisted in project state. */
+  sessionIdForTicket(ticketId: string): string {
+    const mappings = this.storedMappings()
+    return mappings.workers[ticketId] ?? this.resolveFromMappings(workerSessionId(ticketId, this.projectId), mappings)
+  }
+  /** Ticket ID owning a worker Session ID (logical or actual), when it belongs to this cell. */
+  ticketForSession(sessionId: string): string | undefined {
+    const mappings = this.storedMappings()
+    const resolved = this.resolveFromMappings(sessionId, mappings)
+    for (const [ticketId, actual] of Object.entries(mappings.workers)) {
+      if (actual === sessionId || actual === resolved) return ticketId
+    }
+    const logical = mappings.logical[sessionId] ?? sessionId
+    return ticketOfSession(logical, this.projectId) ?? ticketOfSession(resolved, this.projectId)
+  }
+  /** All known managed Session IDs for this cell, including persisted actual primary/fallback/entry/worker IDs. */
+  knownSessionIds(): string[] {
+    const ids = new Set<string>()
+    const add = (id: string | undefined): void => { if (id) ids.add(id) }
+    add(this.host.masterId)
+    add(this.host.store.get<string>(KV.runtime.masterId))
+    const mappings = this.storedMappings()
+    for (const id of Object.keys(mappings.aliases)) add(id)
+    for (const id of Object.values(mappings.aliases)) add(id)
+    for (const id of Object.keys(mappings.logical)) add(id)
+    for (const id of Object.values(mappings.logical)) add(id)
+    for (const id of Object.values(mappings.workers)) add(id)
+    for (const id of Object.keys(mappings.roles)) add(id)
+    const state = this.host.store.get<{ primary?: string; fallback?: string; entries?: string[]; roles?: Record<string, SessionRole> }>(KV.dsh.sessions)
+    add(state?.primary)
+    add(state?.fallback)
+    for (const id of state?.entries ?? []) add(id)
+    for (const id of Object.keys(state?.roles ?? {})) add(id)
+    for (const ticket of this.host.store.tickets.list()) add(this.sessionIdForTicket(ticket.id))
+    return [...ids]
+  }
+  /** Whether a Session ID (logical or actual) is managed by this project cell. */
+  isManagedSession(sessionId: string): boolean {
+    if (!sessionId) return false
+    const mappings = this.storedMappings()
+    const actual = this.resolveFromMappings(sessionId, mappings)
+    if (sessionId === this.host.masterId || actual === this.host.masterId) return true
+    const logicalMaster = this.host.store.get<string>(KV.runtime.masterId)
+    if (logicalMaster && (sessionId === logicalMaster || actual === logicalMaster)) return true
+    if (this.roles.has(sessionId) || this.roles.has(actual)) return true
+    if (mappings.aliases[sessionId] || mappings.logical[sessionId] || mappings.roles[sessionId] || mappings.roles[actual]) return true
+    if (Object.values(mappings.workers).includes(sessionId) || Object.values(mappings.workers).includes(actual)) return true
+    const state = this.host.store.get<{ primary?: string; fallback?: string; entries?: string[]; roles?: Record<string, SessionRole> }>(KV.dsh.sessions)
+    if (state) {
+      if (state.primary === sessionId || state.primary === actual || state.fallback === sessionId || state.fallback === actual) return true
+      if (state.entries?.includes(sessionId) || state.entries?.includes(actual)) return true
+      if (state.roles?.[sessionId] || state.roles?.[actual]) return true
+    }
+    return isManagedSessionId(sessionId, this.projectId) || isManagedSessionId(actual, this.projectId)
+  }
+  /** Resolves a Session's role within this cell, including persisted actual-ID mappings, or undefined when unmanaged. */
   sessionRole(sessionId: string): SessionRole | undefined {
     const explicit = this.roles.get(sessionId)
     if (explicit) return explicit
+    const mappings = this.storedMappings()
+    const actual = this.resolveFromMappings(sessionId, mappings)
+    const mappedRole = mappings.roles[sessionId] ?? mappings.roles[actual]
+    if (mappedRole) return mappedRole
+    const state = this.host.store.get<{ primary?: string; fallback?: string; entries?: string[]; roles?: Record<string, SessionRole> }>(KV.dsh.sessions)
+    if (state) {
+      const storedRole = state.roles?.[sessionId] ?? state.roles?.[actual]
+      if (storedRole) return storedRole
+      if (state.primary === sessionId || state.primary === actual) return 'primary'
+      if (state.fallback === sessionId || state.fallback === actual) return 'fallback'
+      if (state.entries?.includes(sessionId) || state.entries?.includes(actual)) return 'entry'
+    }
+    if (Object.values(mappings.workers).includes(sessionId) || Object.values(mappings.workers).includes(actual)) return 'worker'
     const parsed = roleOfSession(sessionId)
     if (parsed && parsed !== 'worker') {
       if (projectOfSession(sessionId) === this.projectId) return parsed
     }
     if (sessionId === this.host.masterId) return 'primary'
-    if (parsed === 'worker') return ticketOfSession(sessionId, this.projectId) !== undefined ? 'worker' : undefined
+    if (parsed === 'worker' || roleOfSession(actual) === 'worker' || roleOfSession(mappings.logical[sessionId] ?? '') === 'worker') {
+      return this.ticketForSession(sessionId) !== undefined ? 'worker' : undefined
+    }
     return undefined
   }
   /** Public adoption hook used by HostRuntime's lazy DSH listener to decorate a reopened existing agent. */
@@ -191,8 +316,8 @@ export class Sessions implements SessionRoleHost {
     const presetsFiber = ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const role = this.sessionRole(sessionId), agent = ctx.agents.get(sessionId as SessionId)
-        const ticketId = ticketOfSession(sessionId, this.projectId)
-        const ours = this.presetForRole(role, ticketId)
+        const ticketId = this.ticketForSession(sessionId)
+        const ours = this.presetForRole(role, ticketId, sessionId)
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -203,10 +328,17 @@ export class Sessions implements SessionRoleHost {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     }))
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', preset?: string): Promise<Agent> {
+  /**
+   * Resolves or creates session `id` (resolving any persisted logical-to-actual mapping), records the actual returned
+   * Session ID in project KV, sets its explicit role before decoration, initializes its role model, decorates it with
+   * prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`.
+   */
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', preset?: string,
+    expectedRole?: SessionRole): Promise<Agent> {
     const ctx = this.ctx
-    let actualId = id
+    const roleHint = expectedRole ?? (role === 'worker' ? 'worker' : undefined)
+    if (roleHint) this.roles.set(id, roleHint)
+    let actualId = this.resolveSessionId(id)
     let result = await ctx.sessionController.resolveAgent(actualId as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
@@ -215,6 +347,9 @@ export class Sessions implements SessionRoleHost {
       result = await ctx.sessionController.resolveAgent(actualId as SessionId)
     }
     if ('error' in result) throw result.error
+    if (roleHint) this.roles.set(actualId, roleHint)
+    const ticketId = roleHint === 'worker' ? ticketOfSession(id, this.projectId) : undefined
+    this.recordMapping(id, actualId, roleHint, ticketId)
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
@@ -224,13 +359,17 @@ export class Sessions implements SessionRoleHost {
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
-    const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
+    const actualId = this.resolveSessionId(sessionId)
+    let result = await this.ctx.sessionController.resolveAgent(actualId as SessionId)
+    if ('error' in result && actualId !== sessionId) result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     return !('error' in result) && await this.agentDelivery.holds(result.agent, key(requestId))
   }
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
-    const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
+    const actualId = this.resolveSessionId(sessionId)
+    let result = await this.ctx.sessionController.resolveAgent(actualId as SessionId)
+    if ('error' in result && actualId !== sessionId) result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) throw result.error
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
@@ -247,7 +386,7 @@ export class Sessions implements SessionRoleHost {
   }
   /** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
   private async inject(name: string, value: Record<string, unknown>, summary: string): Promise<void> {
-    const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
+    const resolved = await this.ctx.sessionController.resolveAgent(this.resolveSessionId(this.host.masterId) as SessionId)
     if ('error' in resolved) return
     // Deduplicate by notice name and payload hash so retries are idempotent while updated payloads still deliver.
     const text = JSON.stringify(value)
@@ -264,12 +403,14 @@ export class Sessions implements SessionRoleHost {
   }
   /** Returns the prompt version a Session runs under (the one bound on its latest model request, or the current version). */
   promptVersion(sessionId: string): PromptVersion {
-    const revision = this.host.store.get(KV.sessions.prompts(sessionId))?.at(-1)
+    const actualId = this.resolveSessionId(sessionId)
+    const revision = this.host.store.get(KV.sessions.prompts(actualId))?.at(-1)
     return revision === undefined ? this.host.prompts.current() : this.host.prompts.version(revision)
   }
   /** Whether a Session is authorized to read `revision` (its active revision or any revision it previously ran under). */
   mayRead(sessionId: string, revision: number): boolean {
-    return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
+    const actualId = this.resolveSessionId(sessionId)
+    return revision === this.promptVersion(actualId).revision || (this.host.store.get(KV.sessions.prompts(actualId)) ?? []).includes(revision)
   }
   /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
   private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
@@ -285,7 +426,7 @@ export class Sessions implements SessionRoleHost {
   }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
   modelRetry(sessionId: string | undefined) {
-    const retry = sessionId ? this.retryHealth.get(sessionId) : undefined
+    const retry = sessionId ? this.retryHealth.get(this.resolveSessionId(sessionId)) : undefined
     return retry ? { model_retry: retry } : {}
   }
   private updateModelHealth(): void {
@@ -295,7 +436,7 @@ export class Sessions implements SessionRoleHost {
       : { state: 'ready', detail: 'No managed Session is waiting on a model budget retry' })
   }
   private ticketOf(agent: Agent): Ticket | undefined {
-    const ticketId = ticketOfSession(agent.id, this.projectId)
+    const ticketId = this.ticketForSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
   /** Wraps an Executor Session's inherited shell tools so each command injects its non-secret project identity. */
@@ -325,29 +466,42 @@ export class Sessions implements SessionRoleHost {
       binding.disposers.push(agent.ctx.tools.register(definition as never))
     }
   }
-  /** The preset each role keeps when DSH selects another preset for it; only legacy non-cell main stays on the router preset. */
-  private presetForRole(role: SessionRole | undefined, ticketId: string | undefined): string | undefined {
-    if (role === 'primary') return this.host.projectCell ? PROJECT_PRESET : ROUTER_PRESET
+  /** Whether `sessionId` is the legacy/default hidden main Session rather than the visible project primary. */
+  private isLegacyHiddenPrimary(sessionId: string): boolean {
+    if (this.projectId !== 'default') return false
+    const state = this.host.store.get<{ primary?: string }>(KV.dsh.sessions)
+    const lease = this.host.store.get<{ activeSessionId?: string; role?: string }>(KV.dsh.lease)
+    const visiblePrimary = state?.primary ?? (lease?.role === 'primary' ? lease.activeSessionId : undefined)
+    if (visiblePrimary !== undefined) return sessionId !== visiblePrimary
+    const logical = this.host.store.get<string>(KV.runtime.masterId)
+    return sessionId === logical || sessionId === this.host.masterId
+  }
+  /** The preset each role keeps when DSH selects another preset for it; only legacy hidden main stays on the router preset. */
+  private presetForRole(role: SessionRole | undefined, ticketId: string | undefined, sessionId?: string): string | undefined {
+    if (role === 'primary') {
+      if (!this.host.projectCell) return ROUTER_PRESET
+      return sessionId && this.isLegacyHiddenPrimary(sessionId) ? ROUTER_PRESET : PROJECT_PRESET
+    }
     if (role === 'entry') return PROJECT_PRESET
     if (role === 'fallback') return ROUTER_PRESET
     if (role === 'worker' && ticketId && this.host.store.tickets.get(ticketId)) return WORKER_PRESET
     return undefined
   }
   private async decorate(agent: Agent): Promise<void> {
-    if (this.bindings.has(agent)) return
     const host = this.host
-    const explicit = this.roles.get(agent.id)
-    const parsedRole = roleOfSession(agent.id)
-    const inferred = parsedRole && projectOfSession(agent.id) === this.projectId ? parsedRole : undefined
-    const role = explicit ?? (agent.id === host.masterId ? 'primary' : inferred)
+    const role = this.sessionRole(agent.id)
     const master = role === 'primary' || role === 'fallback'
     const entry = role === 'entry'
-    const ticket = master || entry ? undefined : this.ticketOf(agent)
-    if (!master && !entry && !ticket) { this.limitSubagent(agent); return }
-    if (master) this.roles.set(agent.id, role)
+    const ticket = role === 'worker' ? this.ticketOf(agent) : undefined
+    const bindingRole: SessionRole | undefined = master ? role : entry ? 'entry' : ticket ? 'worker' : undefined
+    const existing = this.bindings.get(agent)
+    if (existing && existing.role === bindingRole) return
+    if (existing) this.release(agent)
+    if (!bindingRole) { this.limitSubagent(agent); return }
+    if (master) this.roles.set(agent.id, role!)
     else if (entry) this.roles.set(agent.id, 'entry')
-    else if (ticket) this.roles.set(agent.id, 'worker')
-    const binding: SessionBinding = { disposers: [] }
+    else this.roles.set(agent.id, 'worker')
+    const binding: SessionBinding = { disposers: [], role: bindingRole }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
@@ -418,11 +572,13 @@ export class Sessions implements SessionRoleHost {
   private limitSubagent(agent: Agent): void {
     let parent = agent.session.header.parentSession
     // Up the subagents' parents to the worker, which are loaded while their subagents run.
-    for (let depth = 0; parent !== undefined && ticketOfSession(parent, this.projectId) === undefined && depth < 8; depth++) {
+    for (let depth = 0; parent !== undefined && this.ticketForSession(parent) === undefined && depth < 8; depth++) {
       parent = this.ctx.agents.get(parent)?.session.header.parentSession
     }
-    const ticketId = parent === undefined ? undefined : ticketOfSession(parent, this.projectId)
+    const ticketId = parent === undefined ? undefined : this.ticketForSession(parent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
+    const existing = this.bindings.get(agent)
+    if (existing?.subagent) return
     this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */

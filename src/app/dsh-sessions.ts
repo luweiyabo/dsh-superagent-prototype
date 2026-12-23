@@ -81,7 +81,8 @@ export class ProjectSessionManager {
   private readonly ctx: Context
   private readonly host: HostRuntime
   private readonly queues = new Map<string, Promise<void>>()
-  private readonly frozen = new Set<string>()
+  private readonly handoffChains = new Map<string, Promise<void>>()
+  private readonly frozen = new Map<string, number>()
   private readonly pendingBrain = new Set<string>()
   private readonly bound = new Map<string, { projectId: string; role: SessionRole }>()
   private readonly pendingRecords = new Map<string, Promise<void>>()
@@ -131,6 +132,69 @@ export class ProjectSessionManager {
     this.queues.set(projectId, tail)
     tail.finally(() => { if (this.queues.get(projectId) === tail) this.queues.delete(projectId) })
     return next
+  }
+
+  private abortError(): Error {
+    const error = new Error('Tool execution aborted')
+    error.name = 'AbortError'
+    return error
+  }
+
+  private freeze(projectId: string): void {
+    this.frozen.set(projectId, (this.frozen.get(projectId) ?? 0) + 1)
+  }
+
+  private unfreeze(projectId: string): void {
+    const count = this.frozen.get(projectId) ?? 0
+    if (count <= 1) this.frozen.delete(projectId)
+    else this.frozen.set(projectId, count - 1)
+  }
+
+  private async frozenOperation<T>(projectId: string, work: () => Promise<T>): Promise<T> {
+    this.freeze(projectId)
+    try { return await work() } finally { this.unfreeze(projectId) }
+  }
+
+  /** Runs brain operations (ensure/handoff/fallback) one at a time per project without holding the tool mailbox during drain. */
+  private withHandoffLock<T>(projectId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.handoffChains.get(projectId) ?? Promise.resolve()
+    const next = previous.catch(() => { /* An earlier failed handoff does not block later brain operations. */ }).then(work)
+    const tail = next.then(() => undefined, () => undefined)
+    this.handoffChains.set(projectId, tail)
+    tail.finally(() => { if (this.handoffChains.get(projectId) === tail) this.handoffChains.delete(projectId) })
+    return next
+  }
+
+  /**
+   * Queues a leased tool call in the project mailbox, rejecting promptly when its tool signal aborts while waiting
+   * (for example when a handoff cancels the old brain's turn), so cancellation cannot leave the turn waiting.
+   */
+  private queueWithSignal<T>(projectId: string, signal: AbortSignal | undefined, work: () => Promise<T> | T): Promise<T> {
+    let cancelled = false
+    const previous = this.queues.get(projectId) ?? Promise.resolve()
+    const next = previous.catch(() => { /* Earlier mailbox failure does not block later work. */ }).then(async () => {
+      if (cancelled || signal?.aborted) throw this.abortError()
+      return await work()
+    })
+    const tail = next.then(() => undefined, () => undefined)
+    this.queues.set(projectId, tail)
+    tail.finally(() => { if (this.queues.get(projectId) === tail) this.queues.delete(projectId) })
+    if (!signal) return next
+    return new Promise<T>((resolve, reject) => {
+      const abort = (): void => {
+        cancelled = true
+        reject(this.abortError())
+      }
+      if (signal.aborted) { abort(); return }
+      signal.addEventListener('abort', abort, { once: true })
+      next.then(value => {
+        signal.removeEventListener('abort', abort)
+        resolve(value)
+      }, error => {
+        signal.removeEventListener('abort', abort)
+        reject(error)
+      })
+    })
   }
 
   private projectForCwd(cwd: string): string | undefined {
@@ -287,7 +351,7 @@ export class ProjectSessionManager {
   private assertLease(projectId: string, sessionId: string): void {
     const cell = this.host.cell(projectId)
     if (!cell) throw new Error(`Stale brain lease: project ${projectId} has no loaded cell`)
-    if (this.frozen.has(projectId)) throw new Error(`Stale brain lease: brain handoff is in progress for project ${projectId}`)
+    if ((this.frozen.get(projectId) ?? 0) > 0) throw new Error(`Stale brain lease: brain handoff is in progress for project ${projectId}`)
     const lease = cell.store.get(KV.dsh.lease)
     const active = lease?.activeSessionId ?? cell.contextGovernor.session().physicalSessionId
     if (sessionId !== active) {
@@ -303,11 +367,15 @@ export class ProjectSessionManager {
   }
 
   /** Serializes a main-Session tool call inside the project mailbox and checks its lease before mutating state. */
-  async runWithLease<T>(sessionId: string, work: () => T | Promise<T>): Promise<T> {
+  async runWithLease<T>(sessionId: string, work: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
     const projectId = this.projectForSession(sessionId)
     if (!projectId) throw new Error(`Stale brain lease: Session ${sessionId} is not an active project brain`)
-    return this.queue(projectId, async () => {
+    // Reject new brain calls immediately once a handoff starts, before they queue behind the mailbox commit.
+    if ((this.frozen.get(projectId) ?? 0) > 0) throw new Error(`Stale brain lease: brain handoff is in progress for project ${projectId}`)
+    if (signal?.aborted) throw this.abortError()
+    return this.queueWithSignal(projectId, signal, async () => {
       this.assertLease(projectId, sessionId)
+      if (signal?.aborted) throw this.abortError()
       return await work()
     })
   }
@@ -356,8 +424,9 @@ export class ProjectSessionManager {
       }
       await this.ensureWorkspaceSession(workspace, actual)
       this.bound.set(actual, { projectId, role: 'primary' })
+      cell.sessions.recordSessionId(requested, actual, 'primary')
       cell.sessions.setSessionRole(actual, 'primary')
-      await cell.sessions.ensure(actual, rootPath, `${projectName} 项目对话`, 'orchestrator', PROJECT_PRESET)
+      await cell.sessions.ensure(actual, rootPath, `${projectName} 项目对话`, 'orchestrator', PROJECT_PRESET, 'primary')
       const state = this.sessionsState(cell)
       this.assignBrainSession(state, 'primary', actual)
       this.saveSessionsState(cell, state)
@@ -374,8 +443,9 @@ export class ProjectSessionManager {
       const stateDir = cell.machine.stateDir
       const actual = await createSessionInDirectory(this.ctx as never, requested as SessionId, stateDir, ROUTER_PRESET)
       this.bound.set(actual, { projectId, role: 'fallback' })
+      cell.sessions.recordSessionId(requested, actual, 'fallback')
       cell.sessions.setSessionRole(actual, 'fallback')
-      await cell.sessions.ensure(actual, stateDir, 'dsh-superagent fallback brain', 'orchestrator', ROUTER_PRESET)
+      await cell.sessions.ensure(actual, stateDir, 'dsh-superagent fallback brain', 'orchestrator', ROUTER_PRESET, 'fallback')
       const state = this.sessionsState(cell)
       this.assignBrainSession(state, 'fallback', actual)
       this.saveSessionsState(cell, state)
@@ -403,72 +473,78 @@ export class ProjectSessionManager {
     if (!sessionId) throw new Error('Brain handoff target sessionId must not be empty')
     if (target.role !== 'primary' && target.role !== 'fallback') throw new Error(`Invalid brain role: ${String(target.role)}`)
     if (!await this.isAvailable(sessionId)) throw new Error(`Brain handoff target Session is not available: ${sessionId}`)
-    const previousLease = cell.store.get(KV.dsh.lease)
-    const previousSession = cell.contextGovernor.session()
-    const previousSessionsState = this.sessionsState(cell)
-    const previousBound = this.bound.get(sessionId)
-    const oldActive = previousLease?.activeSessionId ?? previousSession.physicalSessionId
-    if (previousLease && previousLease.activeSessionId === sessionId && previousSession.physicalSessionId === sessionId
-      && previousLease.role === target.role) {
+    const currentLease = cell.store.get(KV.dsh.lease)
+    const currentSession = cell.contextGovernor.session()
+    const oldActive = currentLease?.activeSessionId ?? currentSession.physicalSessionId
+    if (currentLease && currentLease.activeSessionId === sessionId && currentSession.physicalSessionId === sessionId
+      && currentLease.role === target.role) {
       cell.sessions.setSessionRole(sessionId, target.role)
-      return clone(previousLease)
+      const agent = this.ctx.agents.get(sessionId as SessionId)
+      if (agent) await cell.sessions.adopt(agent)
+      return clone(currentLease)
     }
-    this.frozen.add(projectId)
-    try {
-      const oldAgent = this.ctx.agents.get(oldActive as SessionId)
-      if (oldAgent && oldActive !== sessionId) {
-        oldAgent.cancel({ kind: 'user' }, { keepInbox: true })
-        await oldAgent.whenIdle().catch(() => { /* The old brain may already be disposed. */ })
-      }
-      const checkpoint = cell.contextGovernor.checkpoint(cell.contextSnapshotInput(), 'brain-handoff')
-      const lease: BrainLease = {
-        projectId,
-        logicalMasterId: cell.logicalMasterId,
-        activeSessionId: sessionId,
-        role: target.role,
-        epoch: (previousLease?.epoch ?? 0) + 1,
-        leaseToken: randomUUID(),
-      }
-      cell.store.atomic(() => {
-        cell.store.set(KV.dsh.lease, lease)
-        const state = this.sessionsState(cell)
-        this.assignBrainSession(state, target.role, sessionId)
-        cell.store.set(KV.dsh.sessions, state)
-      })
-      try {
-        await cell.contextGovernor.switchActiveSession(sessionId)
-        cell.sessions.setSessionRole(sessionId, target.role)
-        this.bound.set(sessionId, { projectId, role: target.role })
-        const targetAgent = this.ctx.agents.get(sessionId as SessionId)
-        if (targetAgent) await cell.sessions.adopt(targetAgent)
-        if (oldActive !== sessionId) await this.seedFromCheckpoint(cell, projectId, sessionId, checkpoint.id, lease.epoch, checkpoint.snapshot)
-      } catch (error) {
+    // Drain the old agent outside the project mailbox so a tool call that needs the mailbox can fail stale or abort
+    // promptly instead of waiting behind this handoff and keeping the turn from going idle.
+    const oldAgent = this.ctx.agents.get(oldActive as SessionId)
+    if (oldAgent && oldActive !== sessionId) {
+      oldAgent.cancel({ kind: 'user' }, { keepInbox: true })
+      await oldAgent.whenIdle().catch(() => { /* The old brain may already be disposed. */ })
+    }
+    return await this.queue(projectId, async () => {
+        const previousLease = cell.store.get(KV.dsh.lease)
+        const previousSession = cell.contextGovernor.session()
+        const previousSessionsState = this.sessionsState(cell)
+        const previousBound = this.bound.get(sessionId)
+        const checkpoint = cell.contextGovernor.checkpoint(cell.contextSnapshotInput(), 'brain-handoff')
+        const lease: BrainLease = {
+          projectId,
+          logicalMasterId: cell.logicalMasterId,
+          activeSessionId: sessionId,
+          role: target.role,
+          epoch: (previousLease?.epoch ?? 0) + 1,
+          leaseToken: randomUUID(),
+        }
         cell.store.atomic(() => {
-          if (previousLease) cell.store.set(KV.dsh.lease, previousLease)
-          else cell.store.delete(KV.dsh.lease)
-          cell.store.set(KV.dsh.sessions, clone(previousSessionsState))
+          cell.store.set(KV.dsh.lease, lease)
+          const state = this.sessionsState(cell)
+          this.assignBrainSession(state, target.role, sessionId)
+          cell.store.set(KV.dsh.sessions, state)
         })
-        cell.contextGovernor.restoreSession(previousSession)
-        if (previousBound) this.bound.set(sessionId, previousBound)
-        else this.bound.delete(sessionId)
-        const previousRole = previousBound?.role ?? previousSessionsState.roles[sessionId]
-        if (previousRole) cell.sessions.setSessionRole(sessionId, previousRole)
-        else cell.sessions.clearSessionRole(sessionId)
-        throw error
-      }
+        const targetAgent = this.ctx.agents.get(sessionId as SessionId)
+        try {
+          await cell.contextGovernor.switchActiveSession(sessionId)
+          cell.sessions.setSessionRole(sessionId, target.role)
+          this.bound.set(sessionId, { projectId, role: target.role })
+          if (targetAgent) await cell.sessions.adopt(targetAgent)
+          if (oldActive !== sessionId) await this.seedFromCheckpoint(cell, projectId, sessionId, checkpoint.id, lease.epoch, checkpoint.snapshot)
+        } catch (error) {
+          cell.store.atomic(() => {
+            if (previousLease) cell.store.set(KV.dsh.lease, previousLease)
+            else cell.store.delete(KV.dsh.lease)
+            cell.store.set(KV.dsh.sessions, clone(previousSessionsState))
+          })
+          cell.contextGovernor.restoreSession(previousSession)
+          if (previousBound) this.bound.set(sessionId, previousBound)
+          else this.bound.delete(sessionId)
+          const previousRole = previousBound?.role ?? previousSessionsState.roles[sessionId]
+          if (previousRole) cell.sessions.setSessionRole(sessionId, previousRole)
+          else cell.sessions.clearSessionRole(sessionId)
+          if (targetAgent) {
+            try { await cell.sessions.adopt(targetAgent) } catch { /* Re-decorating the restored role is best effort. */ }
+          }
+          throw error
+        }
       try {
         cell.security.audit({ action: 'brain.handoff', subject: projectId, outcome: 'ok',
           detail: { from: oldActive, to: sessionId, role: target.role, epoch: lease.epoch } })
       } catch { /* Audit is best effort. */ }
       return clone(lease)
-    } finally {
-      this.frozen.delete(projectId)
-    }
+    })
   }
 
   /** Hands the project brain lease to an existing target Session, freezing work, draining the old agent, checkpointing, committing and activating. */
   async handoff(projectId: string, target: { sessionId: string; role: 'primary' | 'fallback' }): Promise<BrainLease> {
-    return this.queue(projectId, () => this.handoffUnlocked(projectId, target))
+    return this.withHandoffLock(projectId, () => this.frozenOperation(projectId, () => this.handoffUnlocked(projectId, target)))
   }
 
   private primaryTitle(projectName: string): string {
@@ -488,6 +564,7 @@ export class ProjectSessionManager {
     const workspace = await this.workspaceFor(rootPath)
     const state = this.sessionsState(cell)
     const previousLease = cell.store.get(KV.dsh.lease)
+    const activeBefore = previousLease?.activeSessionId ?? cell.contextGovernor.session().physicalSessionId
     let sessionId: string | undefined
     let created = false
     if (state.primary) {
@@ -505,7 +582,7 @@ export class ProjectSessionManager {
         await this.ensureWorkspaceSession(workspace, existing)
         this.bound.set(existing, { projectId, role: 'primary' })
         cell.sessions.setSessionRole(existing, 'primary')
-        await cell.sessions.ensure(existing, rootPath, this.primaryTitle(project.name), 'orchestrator', PROJECT_PRESET)
+        await cell.sessions.ensure(existing, rootPath, this.primaryTitle(project.name), 'orchestrator', PROJECT_PRESET, 'primary')
         state.entries = state.entries.filter(id => id !== existing)
         state.roles[existing] = 'primary'
         this.saveSessionsState(cell, state)
@@ -528,14 +605,17 @@ export class ProjectSessionManager {
     } else {
       cell.sessions.setSessionRole(sessionId, 'primary')
     }
+    const retire = new Set<string>()
+    if (activeBefore && activeBefore !== sessionId) retire.add(activeBefore)
     const oldFallback = previousLease?.role === 'fallback' ? previousLease.activeSessionId : state.fallback
-    if (oldFallback && oldFallback !== sessionId) {
-      const fallbackAgent = this.ctx.agents.get(oldFallback as SessionId)
-      if (fallbackAgent) {
-        fallbackAgent.cancel({ kind: 'user' }, { keepInbox: true })
-        await fallbackAgent.whenIdle().catch(() => { /* Best effort retirement. */ })
+    if (oldFallback && oldFallback !== sessionId) retire.add(oldFallback)
+    for (const old of retire) {
+      const oldAgent = this.ctx.agents.get(old as SessionId)
+      if (oldAgent) {
+        oldAgent.cancel({ kind: 'user' }, { keepInbox: true })
+        await oldAgent.whenIdle().catch(() => { /* Best effort retirement. */ })
       }
-      try { await this.registry()?.archiveSession?.(oldFallback, { stopActivity: true }) } catch { /* Best effort retirement of the old fallback brain. */ }
+      try { await this.registry()?.archiveSession?.(old, { stopActivity: true }) } catch { /* Best effort retirement of the old brain Session. */ }
     }
     try { await cell.outbox.replayPending('dsh', 100) } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not replay held dsh replies for project %s: %s', projectId, String(error))
@@ -545,14 +625,16 @@ export class ProjectSessionManager {
 
   /** Opens or creates the visible project primary Session in the project root Workspace, hands it the brain lease, and replays held replies. */
   async ensurePrimary(projectId: string): Promise<{ sessionId: string; created: boolean }> {
-    return this.queue(projectId, () => this.ensurePrimaryUnlocked(projectId))
+    return this.withHandoffLock(projectId, () => this.frozenOperation(projectId, () => this.ensurePrimaryUnlocked(projectId)))
   }
 
-  private async ensureFallbackUnlocked(projectId: string): Promise<string> {
+  private async ensureFallbackUnlocked(projectId: string, knownCell?: Runtime): Promise<string> {
     const project = this.host.registry.get(projectId)
     if (!project) throw new Error(`Unknown project: ${projectId}`)
     if (project.status === 'archived') throw new Error(`Project is archived: ${projectId}`)
-    const cell = await this.host.ensureCell(projectId)
+    const cell = knownCell ?? await this.host.ensureCell(projectId)
+    // A pass-triggered fallback ensure must never reload a cell that was unloaded/stopped while the pass was starting.
+    if (knownCell && this.host.cell(projectId) !== knownCell) return this.sessionsState(knownCell).fallback ?? ''
     const state = this.sessionsState(cell)
     const previousLease = cell.store.get(KV.dsh.lease)
     let fallbackId: string | undefined
@@ -566,7 +648,7 @@ export class ProjectSessionManager {
       if (!this.archived(existing) && await this.agentExists(existing)) {
         this.bound.set(existing, { projectId, role: 'fallback' })
         cell.sessions.setSessionRole(existing, 'fallback')
-        await cell.sessions.ensure(existing, cell.machine.stateDir, 'dsh-superagent fallback brain', 'orchestrator', ROUTER_PRESET)
+        await cell.sessions.ensure(existing, cell.machine.stateDir, 'dsh-superagent fallback brain', 'orchestrator', ROUTER_PRESET, 'fallback')
         state.entries = state.entries.filter(id => id !== existing)
         state.roles[existing] = 'fallback'
         this.saveSessionsState(cell, state)
@@ -593,15 +675,16 @@ export class ProjectSessionManager {
 
   /** Creates or restores the hidden router-preset fallback brain in the project state directory and leases the brain to it. */
   async ensureFallback(projectId: string): Promise<string> {
-    return this.queue(projectId, () => this.ensureFallbackUnlocked(projectId))
+    return this.withHandoffLock(projectId, () => this.frozenOperation(projectId, () => this.ensureFallbackUnlocked(projectId)))
   }
 
   /** Ensures the current brain is available before a pass processes queued work, automatically handing off to the fallback when it is not. */
   async ensureBrain(projectId: string): Promise<void> {
-    if (!this.host.cell(projectId)) return
-    return this.queue(projectId, async () => {
+    const existing = this.host.cell(projectId)
+    if (!existing) return
+    return this.withHandoffLock(projectId, async () => {
       const cell = this.host.cell(projectId)
-      if (!cell) return
+      if (!cell || cell !== existing) return
       const lease = cell.store.get(KV.dsh.lease)
       const active = lease?.activeSessionId ?? cell.contextGovernor.session().physicalSessionId
       if (!this.archived(active) && await this.agentExists(active)) {
@@ -610,7 +693,7 @@ export class ProjectSessionManager {
         }
         return
       }
-      await this.ensureFallbackUnlocked(projectId)
+      await this.frozenOperation(projectId, () => this.ensureFallbackUnlocked(projectId, existing))
     })
   }
 

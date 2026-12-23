@@ -23,7 +23,7 @@ export interface MainToolsHost {
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'sessionIdForTicket'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
@@ -37,7 +37,7 @@ export interface MainToolsHost {
   /** Throws a stale/not-active-brain error unless `sessionId` holds the project's brain lease. */
   checkLease(sessionId: string): void
   /** Runs a brain tool inside the project mailbox after checking the lease; optional for legacy hosts. */
-  runWithLease?<T>(sessionId: string, work: () => T | Promise<T>): Promise<T>
+  runWithLease?<T>(sessionId: string, work: () => T | Promise<T>, signal?: AbortSignal): Promise<T>
 }
 /** Wraps a main-Session brain tool so its lease is checked inside the project mailbox before it mutates state. */
 function guarded<S extends z.ZodType>(host: MainToolsHost, agent: Agent, tool: Tool<S>): Tool<S> {
@@ -45,7 +45,7 @@ function guarded<S extends z.ZodType>(host: MainToolsHost, agent: Agent, tool: T
     ...tool,
     execute: async (args, signal) => {
       const run = () => { host.checkLease(agent.id); return tool.execute(args, signal) }
-      return host.runWithLease ? host.runWithLease(agent.id, run) : run()
+      return host.runWithLease ? host.runWithLease(agent.id, run, signal) : run()
     },
   }
 }
