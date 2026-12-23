@@ -43,6 +43,7 @@ describe('Session IDs', () => {
   it('namespaces non-default master and entry Sessions and recognizes legacy master ids', () => {
     expect(masterSessionId('alpha', 2, 'primary')).toBe('superagent-alpha-primary-2')
     expect(masterSessionId('alpha', 2, 'fallback')).toBe('superagent-alpha-fallback-2')
+    expect(() => masterSessionId('default', 1, 'primary')).toThrow(/legacy/i)
     expect(projectOfSession('superagent-alpha-primary-2')).toBe('alpha')
     expect(projectOfSession('superagent-alpha-fallback-2')).toBe('alpha')
     expect(projectOfSession('superagent-alpha-entry-3b2a8f5e-1')).toBe('alpha')

@@ -41,6 +41,13 @@ async function acceptManual(h: HostRuntimeHost, cell: { masterId: string; projec
   expect(ticketId).toBeTruthy()
   return { ticketId: ticketId!, sessionId: workerSessionId(ticketId!, cell.project.id) }
 }
+/** Ends one agent turn in the fixture, announcing the idle transition DSH would emit. */
+function idleAgent(h: HostRuntimeHost, sessionId: string): void {
+  const agent = h.agents.get(sessionId)
+  if (!agent) throw new Error(`Unknown agent: ${sessionId}`)
+  agent.status = 'idle'
+  h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+}
 
 describe('HostRuntime project cells', () => {
   let h: HostRuntimeHost | undefined
@@ -322,6 +329,7 @@ describe('HostRuntime project cells', () => {
     const wb = await acceptManual(h, cb, 'beta-shared')
     expect(cb.store.tickets.get(wb.ticketId)!.assignments[0]!.state).toBe('pending')
     expect(h.host.scheduler.queued(b.id)).toBe(1)
+    expect(cb.hasActiveWork()).toBe(true)
     expect(h.agents.has(wb.sessionId)).toBe(false)
 
     const agentA = h.agents.get(wa.sessionId)!
@@ -413,8 +421,8 @@ describe('HostRuntime project cells', () => {
     // End the active work before unloading; the ticket and DSH Session persist.
     cell.engine.stopTicket(accepted.ticketId, 'test teardown')
     await cell.idle()
-    agent.status = 'idle'
-    h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+    idleAgent(h, accepted.sessionId)
+    idleAgent(h, cell.masterId)
     await vi.waitFor(() => expect(cell.executor.activeCount()).toBe(0))
     await h.host.unloadCell(project.id)
     expect(h.host.cell(project.id)).toBeUndefined()
@@ -453,16 +461,116 @@ describe('HostRuntime project cells', () => {
     await h.host.projectAction(b.id, 'resume')
     await vi.waitFor(() => expect(h!.host.scheduler.queued(b.id)).toBe(1))
 
+    expect(cb.hasActiveWork()).toBe(true)
     await h.host.projectAction(b.id, 'archive')
     expect(h.host.cell(b.id)).toBeUndefined()
     expect(h.host.scheduler.queued(b.id)).toBe(0)
+    h.registry.remove(b.id)
+    expect(h.host.scheduler.queued(b.id)).toBe(0)
     // Releasing A must not start the archived project's waiter.
-    const agentA = h.agents.get(wa.sessionId)!
-    agentA.status = 'idle'
-    h.ctx.emit('agent/status', { agent: agentA, status: 'idle' } as never)
+    idleAgent(h, wa.sessionId)
     await new Promise(resolve => setTimeout(resolve, 25))
     expect(h.agents.has(wb.sessionId)).toBe(false)
     expect(h.host.scheduler.active(b.id)).toBe(0)
+  })
+
+  it('reloads and adopts the primary Session after its cell unloads', async () => {
+    h = await startHostRuntime()
+    const project = h.registry.create({ name: 'Primary Reload', rootPath: h.dir('primary-reload') })
+    const cell = await h.host.ensureCell(project.id)
+    const masterId = cell.masterId
+    expect(cell.hasActiveWork()).toBe(false)
+    expect(h.tools.get(masterId)?.has('orchestrator_route')).toBe(true)
+    await h.host.unloadCell(project.id)
+    expect(h.host.cell(project.id)).toBeUndefined()
+    expect(h.tools.get(masterId)?.has('orchestrator_route')).not.toBe(true)
+
+    await h.emitAgentCreated(masterId)
+    await vi.waitFor(() => expect(h!.host.cell(project.id)).toBeDefined())
+    await vi.waitFor(() => expect(h!.tools.get(masterId)?.has('orchestrator_route')).toBe(true))
+    expect(h.host.cell(project.id)!.sessions.sessionRole(masterId)).toBe('primary')
+
+    await h.host.unloadCell(project.id)
+    h.emitSessionCreated(masterId)
+    await vi.waitFor(() => expect(h!.host.cell(project.id)).toBeDefined())
+    await vi.waitFor(() => expect(h!.tools.get(masterId)?.has('orchestrator_route')).toBe(true))
+  })
+
+  it('waits on the scheduler for a direct worker turn without a reservation and releases it when idle', async () => {
+    h = await startHostRuntime()
+    h.host.hostConfig.update({ globalMaxWorkers: 1 })
+    const a = h.registry.create({ name: 'Alpha Direct', rootPath: h.dir('alpha-direct') })
+    const b = h.registry.create({ name: 'Beta Direct', rootPath: h.dir('beta-direct') })
+    const ca = await h.host.ensureCell(a.id), cb = await h.host.ensureCell(b.id)
+    allowManual(ca)
+    const accepted = await acceptManual(h, ca, 'alpha-direct')
+    const ticket = ca.store.tickets.get(accepted.ticketId)!
+    const mirrored = { ...structuredClone(ticket), execution: ticket.execution ? { ...ticket.execution,
+      directory: join(h.registry.stateDirOf(b.id), 'work', ticket.execution.name) } : undefined }
+    cb.store.tickets.save(mirrored)
+    const workerB = workerSessionId(accepted.ticketId, b.id)
+    await h.controller.create({ sessionId: workerB, cwd: b.rootPath, agentPreset: WORKER_PRESET })
+    await h.emitAgentCreated(workerB)
+    expect(h.host.scheduler.active(a.id)).toBe(1)
+
+    // A person starts a direct turn in B's visible worker Session while the sole global slot is held by A.
+    const agentB = h.agents.get(workerB)!
+    agentB.status = 'running'
+    h.ctx.emit('agent/status', { agent: agentB, status: 'running' } as never)
+    await vi.waitFor(() => expect(h!.host.scheduler.queued(b.id)).toBe(1))
+    expect(h.host.scheduler.active(b.id)).toBe(0)
+
+    // Releasing A grants the direct turn its lease; ending the turn releases it again.
+    idleAgent(h, accepted.sessionId)
+    await vi.waitFor(() => expect(h!.host.scheduler.active(b.id)).toBe(1))
+    expect(h.host.scheduler.queued(b.id)).toBe(0)
+    idleAgent(h, workerB)
+    await vi.waitFor(() => expect(h!.host.scheduler.active(b.id)).toBe(0))
+  })
+
+  it('refuses unloadCell while active work remains and unloads once idle', async () => {
+    h = await startHostRuntime()
+    // Active master turn.
+    const p1 = h.registry.create({ name: 'Guard Turn', rootPath: h.dir('guard-turn') })
+    const c1 = await h.host.ensureCell(p1.id)
+    expect(c1.hasActiveWork()).toBe(false)
+    h.agents.get(c1.masterId)!.status = 'running'
+    expect(c1.hasActiveWork()).toBe(true)
+    await expect(h.host.unloadCell(p1.id)).rejects.toThrow(/active work remains/i)
+    expect(h.host.cell(p1.id)).toBe(c1)
+    idleAgent(h, c1.masterId)
+    await h.host.unloadCell(p1.id)
+    expect(h.host.cell(p1.id)).toBeUndefined()
+
+    // Pending effect.
+    const p2 = h.registry.create({ name: 'Guard Effect', rootPath: h.dir('guard-effect') })
+    const c2 = await h.host.ensureCell(p2.id)
+    await c2.settings.pause(true, 'panel')
+    c2.effects.enqueue('launch', 'blocked-unload', { ticketId: 'missing', assignmentId: 'missing' })
+    expect(c2.hasActiveWork()).toBe(true)
+    await expect(h.host.unloadCell(p2.id)).rejects.toThrow(/active work remains/i)
+    expect(h.host.cell(p2.id)).toBe(c2)
+    c2.effects.cancel('launch', 'blocked-unload')
+    expect(c2.hasActiveWork()).toBe(false)
+    await h.host.unloadCell(p2.id)
+    expect(h.host.cell(p2.id)).toBeUndefined()
+
+    // Active ticket, worker turn and scheduler lease.
+    const p3 = h.registry.create({ name: 'Guard Ticket', rootPath: h.dir('guard-ticket') })
+    const c3 = await h.host.ensureCell(p3.id)
+    allowManual(c3)
+    const accepted = await acceptManual(h, c3, 'guard-ticket')
+    expect(c3.hasActiveWork()).toBe(true)
+    expect(h.host.scheduler.active(p3.id)).toBe(1)
+    await expect(h.host.unloadCell(p3.id)).rejects.toThrow(/active work remains/i)
+    expect(h.host.cell(p3.id)).toBe(c3)
+    c3.engine.stopTicket(accepted.ticketId, 'guard teardown')
+    await c3.idle()
+    idleAgent(h, c3.masterId)
+    idleAgent(h, accepted.sessionId)
+    await vi.waitFor(() => expect(c3.hasActiveWork()).toBe(false))
+    await h.host.unloadCell(p3.id)
+    expect(h.host.cell(p3.id)).toBeUndefined()
   })
 
   it('waits for an in-flight unload before constructing a replacement cell', async () => {

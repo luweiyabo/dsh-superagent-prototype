@@ -161,6 +161,7 @@ export class Sessions implements SessionRoleHost {
     const ctx = this.ctx
     this.installDisposers.push(ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
+      this.roles.delete(agent.id)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     }))
     this.installDisposers.push(ctx.on('session/event', (session, event) => {
@@ -437,6 +438,7 @@ export class Sessions implements SessionRoleHost {
   /** Releases host listeners, prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
   dispose(): void {
     for (const agent of [...this.bindings.keys()]) this.release(agent)
+    this.roles.clear()
     for (const dispose of this.installDisposers.splice(0).reverse()) {
       try { dispose() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release a Session listener: %s', String(error)) }
     }

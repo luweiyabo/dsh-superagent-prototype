@@ -31,7 +31,8 @@ function parseWorker(sessionId: string): { projectId: string; ticketId: string }
 
 /** Build a non-default project master Session ID (`superagent-<projectId>-<role>-<epoch>`); legacy/default master IDs stay with Runtime. */
 export function masterSessionId(projectId: string, epoch: number, role: 'primary' | 'fallback'): string {
-  // Default keeps Runtime's persisted `orchestrator-<key(stateDir)>` identity instead of this helper.
+  // Default keeps Runtime's persisted `orchestrator-<key(stateDir)>` identity instead of minting a superagent- id.
+  if (projectId === 'default') throw new Error('Default project master Session IDs use the legacy orchestrator-<key> identity')
   if (!validProjectId(projectId)) throw new Error(`Invalid project id: ${projectId}`)
   if (!Number.isInteger(epoch) || epoch < 0) throw new Error('epoch must be a non-negative integer')
   return `superagent-${projectId}-${role}-${epoch}`

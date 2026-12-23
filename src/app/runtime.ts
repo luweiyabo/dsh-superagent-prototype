@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, UserError, key, reasonText, ticketStage, type EngineForSettings, type OutboundMessage, type ReceiveResult, type Ticket, type Trigger }
+import { Engine, UserError, key, reasonText, runningAssignment, ticketStage, type EngineForSettings, type OutboundMessage, type ReceiveResult, type Ticket, type Trigger }
   from '../core/index.ts'
 import { allowedSender, policyVersion, settingsPolicy, type Settings as PolicySettings, type SettingsBlock } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -232,6 +232,7 @@ export class Runtime implements SourceHost {
   private readonly restart: () => void
   private readonly cellMode: boolean
   private readonly options?: ProjectCellOptions
+  private readonly scheduler?: WorkerScheduler
   private readonly projectStatus?: () => ProjectRecord['status']
   private reloadTimer?: ReturnType<typeof setTimeout>
   private reloadPending = false
@@ -254,6 +255,7 @@ export class Runtime implements SourceHost {
     const cellOptions = options
     this.cellMode = cellOptions !== undefined
     this.options = cellOptions
+    this.scheduler = cellOptions?.host.scheduler
     this.project = cellOptions
       ? structuredClone(cellOptions.project)
       : { id: 'default', name: 'Default', status: 'active', createdAt: now(), updatedAt: now() }
@@ -351,22 +353,18 @@ export class Runtime implements SourceHost {
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, audit: event => { security.audit(event) }, requestPass: () => { this.passes.request() },
         ...(cellOptions ? { reloadCell: () => { this.scheduleReload() } } : {}) })
+      // In cell mode the shared host scheduler enforces the registry project and host global limits; legacy mode retains local limits.
+      const maxWorkers = cellOptions ? undefined : () => {
+        const base = store.settings().executor.maxWorkers
+        const quota = metrics.quotaConfig()
+        const workspace = workspaces.active().id
+        const workspaceLimit = quota?.workspaceQuotas?.[workspace]?.maxWorkers ?? workspaces.get(workspace)?.maxWorkers
+        return Math.min(base, quota?.globalMaxWorkers ?? base, workspaceLimit ?? base)
+      }
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger), projectId: this.project.id,
-        ...(cellOptions ? { scheduler: cellOptions.host.scheduler } : {}), maxWorkers: () => {
-          const base = store.settings().executor.maxWorkers
-          const quota = metrics.quotaConfig()
-          if (cellOptions) {
-            // In cell mode the shared host scheduler enforces the registry project limit and host global limit.
-            if (cellOptions.host.scheduler) return base
-            const projectLimit = cellOptions.project.maxWorkers ?? quota?.workspaceQuotas?.[cellOptions.project.id]?.maxWorkers
-            return Math.min(base, quota?.globalMaxWorkers ?? base, projectLimit ?? base)
-          }
-          const workspace = workspaces.active().id
-          const workspaceLimit = quota?.workspaceQuotas?.[workspace]?.maxWorkers ?? workspaces.get(workspace)?.maxWorkers
-          return Math.min(base, quota?.globalMaxWorkers ?? base, workspaceLimit ?? base)
-        } })
+        ...(cellOptions ? { scheduler: cellOptions.host.scheduler } : {}), ...(maxWorkers ? { maxWorkers } : {}) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(runtime.masterId, id, text, 'steer'), governor,
@@ -660,6 +658,35 @@ export class Runtime implements SourceHost {
       await archiveWorkerDshSession(this.ctx as never, sessionId).catch(() => {})
     }
     queueMicrotask(() => { void attempt(5).catch(() => {}) })
+  }
+  /**
+   * Whether this cell still has active work that must prevent hibernate/unload: any managed Agent not idle (master,
+   * worker or entry Session), pending/running effects, an open Ticket with a running Assignment, or active/queued
+   * scheduler leases for this project.
+   */
+  hasActiveWork(): boolean {
+    const agents = this.ctx.agents as unknown as { get(id: string): Agent | undefined; list?: () => Agent[]; values?: () => Iterable<Agent> }
+    if (agents.list) {
+      for (const agent of agents.list()) {
+        if (agent.status !== 'idle' && (String(agent.id) === this.masterId || String(agent.id) === this.logicalMasterId
+          || isManagedSession(String(agent.id), this.project.id))) return true
+      }
+    } else if (agents.values) {
+      for (const agent of agents.values()) {
+        if (agent.status !== 'idle' && (String(agent.id) === this.masterId || String(agent.id) === this.logicalMasterId
+          || isManagedSession(String(agent.id), this.project.id))) return true
+      }
+    } else {
+      const known = [this.masterId, this.logicalMasterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id, this.project.id))]
+      for (const id of new Set(known)) {
+        const agent = agents.get(id)
+        if (agent && agent.status !== 'idle') return true
+      }
+    }
+    if (this.effects.hasPending()) return true
+    if (this.store.tickets.open().some(ticket => runningAssignment(ticket) !== undefined)) return true
+    if (this.scheduler && (this.scheduler.active(this.project.id) > 0 || this.scheduler.queued(this.project.id) > 0)) return true
+    return false
   }
   /** Effective execution directory root for Worker directories and DSH workspace guards. */
   executionRoot(): string { return this.store.settings().executor.directory || join(this.machine.stateDir, 'work') }
