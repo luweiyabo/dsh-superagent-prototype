@@ -60,7 +60,9 @@ function issue(number: number, repository: string): GithubIssue {
   return { id: 1000 + number, number, title: `Issue ${number}`, body: 'details', state: 'open', created_at: NOW, updated_at: NOW,
     html_url: `https://github.com/${repository}/issues/${number}`, user: { login: 'alice', type: 'User' } }
 }
-const triggerId = (number: number) => issueTrigger(issue(number, 'acme/one'), 'agent-bot').id
+const triggerId = (number: number, repository = 'acme/one') => issueTrigger(issue(number, repository), 'agent-bot').id
+const cachedBots = (host: HostRuntimeHost) =>
+  (host.host as unknown as { projectFeishuBots: Map<string, unknown> }).projectFeishuBots
 
 describe('source bindings and routing on HostRuntime', () => {
   it('rejects conflicting Feishu settings atomically, claims per-project bindings, and releases them on delete', async () => {
@@ -91,15 +93,84 @@ describe('source bindings and routing on HostRuntime', () => {
     expect(host.host.cell(b.id)!.store.settings().sources.feishu).toBeUndefined()
     expect(host.host.entryBindings.list().filter(binding => binding.projectId === b.id)).toEqual([])
     expect(host.host.entryBindings.find('feishu-chat', `${FEISHU_KEY}:oc_shared`)).toBe(a.id)
+    // A rejected save must not leave validation-time Feishu bot metadata cached for the project.
+    expect(cachedBots(host).get(b.id)).toBeUndefined()
 
     await saveFeishu(cb, ['oc_b'])
     expect(host.host.entryBindings.find('feishu-chat', `${FEISHU_KEY}:oc_b`)).toBe(b.id)
+    expect(cachedBots(host).get(b.id)).toBeDefined()
     await host.host.projectAction(b.id, 'pause')
     expect(host.host.entryBindings.find('feishu-chat', `${FEISHU_KEY}:oc_b`)).toBe(b.id)
     host.registry.remove(b.id)
     expect(host.host.entryBindings.find('feishu-chat', `${FEISHU_KEY}:oc_b`)).toBeUndefined()
     expect(host.host.entryBindings.list().filter(binding => binding.projectId === b.id)).toEqual([])
     expect(host.host.entryBindings.find('feishu-chat', `${FEISHU_KEY}:oc_shared`)).toBe(a.id)
+  }, 30_000)
+
+  it('serializes concurrent conflicting Feishu saves so exactly one persists and the binding store matches persisted settings', async () => {
+    let lark!: string
+    const slowProbe = async (argv: readonly string[]): Promise<string> => {
+      if (argv.join(' ').includes('auth status')) await new Promise(resolve => setTimeout(resolve, 20))
+      return setupProbe(argv)
+    }
+    h = await startHostRuntime({ probe: slowProbe, seed: directory => {
+      lark = program(join(directory, 'lark-bot'), 'exit 0')
+    } })
+    const host = h
+    host.host.sources.register(feishuKind)
+    const a = host.registry.create({ name: 'Alpha', rootPath: host.dir('alpha') })
+    const b = host.registry.create({ name: 'Beta', rootPath: host.dir('beta') })
+    const ca = await host.host.ensureCell(a.id)
+    const cb = await host.host.ensureCell(b.id)
+    const saveFeishu = (cell: typeof ca) => {
+      const block = cell.settings.block('source:feishu')
+      return cell.settings.save('source:feishu', { enabled: true, config: {
+        cli: lark, chats: [{ chatId: 'oc_race', listen: 'mentions' }], directMessages: false,
+      } }, block.revision, 'panel')
+    }
+    const results = await Promise.allSettled([saveFeishu(ca), saveFeishu(cb)])
+    const fulfilled = results.filter(result => result.status === 'fulfilled')
+    const rejected = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    expect(fulfilled).toHaveLength(1)
+    expect(rejected).toHaveLength(1)
+    expect(String(rejected[0]!.reason)).toMatch(/conflict/i)
+    const winner = results[0]?.status === 'fulfilled' ? a : b
+    const loser = winner.id === a.id ? b : a
+    const stored = (projectId: string) => {
+      const store = new Store(join(host.registry.stateDirOf(projectId), 'orchestrator.sqlite'))
+      try { return store.settings() } finally { store.close() }
+    }
+    expect(stored(winner.id).sources.feishu?.config).toMatchObject({ chats: [{ chatId: 'oc_race' }] })
+    expect(stored(loser.id).sources.feishu).toBeUndefined()
+    const key = `${FEISHU_KEY}:oc_race`
+    expect(host.host.entryBindings.find('feishu-chat', key)).toBe(winner.id)
+    expect(host.host.entryBindings.list().filter(binding => binding.kind === 'feishu-chat' && binding.key === key))
+      .toEqual([{ kind: 'feishu-chat', key, projectId: winner.id }])
+    expect(cachedBots(host).get(winner.id)).toBeDefined()
+    expect(cachedBots(host).get(loser.id)).toBeUndefined()
+  }, 30_000)
+
+  it('fails restore when a configured Feishu bot cannot be resolved instead of claiming zero bindings', async () => {
+    let larkBroken!: string
+    const probe = async (argv: readonly string[]): Promise<string> => {
+      const command = argv.join(' ')
+      if (command.includes('lark-broken') && command.includes('auth status')) return ''
+      return setupProbe(argv)
+    }
+    h = await startHostRuntime({ probe, seed: directory => {
+      larkBroken = program(join(directory, 'lark-broken'), 'exit 0')
+    } })
+    const host = h
+    const b = host.registry.create({ name: 'Broken Bot', rootPath: host.dir('broken-bot'), repository: 'acme/b' })
+    await host.host.projectAction(b.id, 'archive')
+    expect(host.host.entryBindings.find('github-repo', 'acme/b')).toBeUndefined()
+    seedProjectSettings(host, b.id, settings => ({ ...settings, sources: { ...settings.sources, feishu: {
+      enabled: true, config: { cli: larkBroken, chats: [{ chatId: 'oc_x', listen: 'mentions' }], directMessages: false },
+    } } }))
+    await expect(host.host.projectAction(b.id, 'restore')).rejects.toThrow(/Feishu bot resolution failed/i)
+    expect(host.registry.get(b.id)?.status).toBe('archived')
+    expect(host.host.cell(b.id)).toBeUndefined()
+    expect(host.host.entryBindings.list().filter(binding => binding.projectId === b.id)).toEqual([])
   }, 30_000)
 
   it('fails restore on conflicting project bindings, then reclaims repository and Feishu bindings from the project DB', async () => {
@@ -208,7 +279,7 @@ describe('source bindings and routing on HostRuntime', () => {
       const current = host.host.cell(a.id)
       expect(current).toBeDefined()
       expect(current!.setup.deployment.repository).toBe('ACME/Three')
-      expect(current!.store.triggers.get(triggerId(31))).toBeTruthy()
+      expect(current!.store.triggers.get(triggerId(31, 'ACME/Three'))).toBeTruthy()
     }, { timeout: 8000 })
     const reloaded = host.host.cell(a.id)!
     expect(requests.map(path => path.toLowerCase())).toEqual(expect.arrayContaining(['acme/three/notifications', 'acme/three/issues/31']))
@@ -218,7 +289,7 @@ describe('source bindings and routing on HostRuntime', () => {
     nextIssues['acme/three'] = 13
     await pollRound(reloaded.context(githubKind))
     await reloaded.idle()
-    expect(reloaded.store.triggers.get(triggerId(13))).toBeTruthy()
+    expect(reloaded.store.triggers.get(triggerId(13, 'ACME/Three'))).toBeTruthy()
     expect(reloaded.store.threads.get('github:13')?.evaluating).toBeUndefined()
   }, 30_000)
 
@@ -250,8 +321,8 @@ describe('source bindings and routing on HostRuntime', () => {
     })
     mountPlugin(applyGithub, host)
     await vi.waitFor(() => expect(host.host.cell(a.id)?.store.triggers.get(triggerId(11))).toBeTruthy(), { timeout: 6000 })
-    await vi.waitFor(() => expect(host.host.cell(b.id)?.store.triggers.get(triggerId(22))).toBeTruthy(), { timeout: 6000 })
-    expect(host.host.cell(a.id)!.store.triggers.get(triggerId(22))).toBeUndefined()
+    await vi.waitFor(() => expect(host.host.cell(b.id)?.store.triggers.get(triggerId(22, 'acme/two'))).toBeTruthy(), { timeout: 6000 })
+    expect(host.host.cell(a.id)!.store.triggers.get(triggerId(22, 'acme/two'))).toBeUndefined()
     expect(host.host.cell(b.id)!.store.triggers.get(triggerId(11))).toBeUndefined()
 
     await host.host.projectAction(b.id, 'archive')

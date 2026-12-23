@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync }
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EntryBindingStore } from '../src/app/entry-bindings.ts'
+import { BindingConflictError, EntryBindingStore } from '../src/app/entry-bindings.ts'
 
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
@@ -19,6 +19,7 @@ describe('EntryBindingStore', () => {
     const store = new EntryBindingStore({ stateDir: tempState() })
     store.claim('a', [{ kind: 'github-repo', key: 'acme/widgets' }, { kind: 'feishu-chat', key: 'cli_1:oc_a' }])
     expect(store.find('github-repo', 'ACME/Widgets')).toBe('a')
+    expect(() => store.claim('b', [{ kind: 'feishu-chat', key: 'cli_1:oc_a' }])).toThrow(BindingConflictError)
     expect(() => store.claim('b', [{ kind: 'feishu-chat', key: 'cli_1:oc_a' }])).toThrow('conflict')
     expect(() => store.claim('b', [{ kind: 'feishu-wildcard', key: 'cli_1' }])).toThrow('conflict')
     store.setFeishuDefault('cli_1', 'a')

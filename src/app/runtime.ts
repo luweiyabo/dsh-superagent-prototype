@@ -41,6 +41,7 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
+import { BindingConflictError } from './entry-bindings.ts'
 import { ProjectSetup, type ProjectSetupResult } from './project-setup.ts'
 import type { ProjectRecord } from './projects.ts'
 import type { WorkerScheduler } from './worker-scheduler.ts'
@@ -89,11 +90,15 @@ export interface ProjectCellOptions {
     projectStatus?: () => ProjectRecord['status']
     /** Current authoritative repository from the host registry. */
     repository?: () => string | undefined
-    /** Validates host-level entry bindings for a candidate project settings save before it is persisted. */
+    /** Validates and reserves host-level entry bindings for a candidate project settings save before it is persisted. */
     validateSourceSave?: (projectId: string, block: SettingsBlock, current: PolicySettings, candidate: PolicySettings,
       feishuBot: FeishuBot | undefined) => void | Promise<void>
-    /** Notifies the host after a project settings block was saved so bindings and ingress can refresh. */
+    /** Clears a pending source-save reservation when validation, an account check, staleness or a no-op rejects the save. */
+    settingsNotSaved?: (projectId: string, block: SettingsBlock) => void
+    /** Commits reserved bindings and refreshes ingress after a project settings block was persisted. */
     projectSettingsChanged?: (projectId: string, block: SettingsBlock, before: PolicySettings, after: PolicySettings) => void
+    /** Serializes host-level settings saves from validation through binding commit. */
+    serializeSettingsSave?: <T>(work: () => Promise<T>) => Promise<T>
   }
 }
 
@@ -394,12 +399,15 @@ export class Runtime implements SourceHost {
             try {
               await cellOptions.host.validateSourceSave?.(this.project.id, block, current, candidate, bot)
             } catch (error) {
-              const message = error instanceof Error ? error.message : String(error)
-              if (/conflict/i.test(message)) throw new UserError('bindingConflict', { detail: message.replace(/^Entry binding conflict:\s*/i, '') })
+              if (error instanceof BindingConflictError) {
+                throw new UserError('bindingConflict', { detail: error.message.replace(/^Entry binding conflict:\s*/i, '') })
+              }
               throw error
             }
           },
+          settingsNotSaved: block => { cellOptions.host.settingsNotSaved?.(this.project.id, block) },
           settingsSaved: (block, before, after) => { cellOptions.host.projectSettingsChanged?.(this.project.id, block, before, after) },
+          ...(cellOptions.host.serializeSettingsSave ? { serializeSettingsSave: cellOptions.host.serializeSettingsSave } : {}),
         } : {}) })
       // In cell mode the shared host scheduler enforces the registry project and host global limits; legacy mode retains local limits.
       const maxWorkers = cellOptions ? undefined : () => {

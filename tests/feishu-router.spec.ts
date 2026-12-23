@@ -75,6 +75,8 @@ describe('FeishuRouter', () => {
       project('b', { config: config({ chats: ['oc_same'] }) }),
     ])
     expect(result.conflicts).toEqual(expect.arrayContaining([expect.stringContaining('conflict')]))
+    expect(router.conflictsFor('cli_1').length).toBeGreaterThan(0)
+    expect(router.conflictsFor('cli_2')).toEqual([])
     expect(router.route('cli_1', 'oc_same', false)).toBeUndefined()
     expect(router.chatBinding('cli_1', 'oc_same')).toBeUndefined()
   })

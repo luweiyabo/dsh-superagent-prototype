@@ -14,7 +14,7 @@ import { health, type Health, type SourceContext, type SourceHost } from './host
 import { KV } from '../kv.ts'
 import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach } from './poll.ts'
 import type { FeishuConfig } from './feishu.ts'
-import { FeishuRouter, feishuBotKey, type FeishuBindingProject } from './feishu-router.ts'
+import { FeishuRouter, feishuBotKey, FEISHU_HEALTH, type FeishuBindingProject } from './feishu-router.ts'
 
 export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
   Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
@@ -112,13 +112,13 @@ async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   } })
 }
 
-const FEISHU_KIND = { kind: SOURCE, health: ['feishu', 'history'] } as const
+const FEISHU_KIND = { kind: SOURCE, health: FEISHU_HEALTH } as const
 
 interface FeishuProjectLoop { ctx: SourceContext; controller: AbortController; task: Promise<unknown> }
 interface FeishuConsumerLoop {
   cli: string; botId: string; appId: string; controller: AbortController; task: Promise<unknown>; projectIds: string[]
 }
-interface FeishuProjectEntry { status: 'active' | 'paused'; ctx: SourceContext; config?: FeishuConfig; bot?: FeishuBot }
+interface FeishuProjectEntry { status: FeishuBindingProject['status']; ctx: SourceContext; config?: FeishuConfig; bot?: FeishuBot }
 
 async function runFeishuProject(ctx: SourceContext, signal: AbortSignal): Promise<unknown> {
   return Promise.allSettled([projectStatusLoop(ctx, signal), backfillLoop(ctx, signal), chatNamesLoop(ctx, signal)])
@@ -214,7 +214,13 @@ export class FeishuIngress {
   private refresh(): Promise<void> {
     if (this.stopped) return Promise.resolve()
     if (this.refreshing) { this.dirty = true; return this.refreshing }
-    const run = this.recompute().catch(() => { /* Health entries report failures; ingress stays alive for later changes. */ }).finally(() => {
+    const run = this.recompute().catch(error => {
+      const detail = `Feishu ingress refresh failed: ${String(error)}`
+      for (const entry of this.contexts.values()) {
+        if (!entry.config) continue
+        try { entry.ctx.report('feishu', { state: 'error', detail }) } catch { /* Best effort health update. */ }
+      }
+    }).finally(() => {
       this.refreshing = undefined
       if (this.dirty && !this.stopped) { this.dirty = false; void this.refresh() }
     })
@@ -235,7 +241,7 @@ export class FeishuIngress {
       try { config = enabled(ctx) } catch { config = undefined }
       let bot: FeishuBot | undefined
       try { if (config && ctx.configured()) bot = ctx.deployment.feishu } catch { bot = undefined }
-      entries.set(project.id, { status: project.status as 'active' | 'paused', ctx,
+      entries.set(project.id, { status: project.status as FeishuBindingProject['status'], ctx,
         ...(config ? { config } : {}), ...(bot ? { bot } : {}) })
     }
     if (this.stopped) return
@@ -255,7 +261,9 @@ export class FeishuIngress {
     for (const [projectId, entry] of entries) {
       if (!entry.config || this.projectLoops.has(projectId)) continue
       const controller = new AbortController()
-      const task = runFeishuProject(entry.ctx, controller.signal).catch(() => {})
+      const task = runFeishuProject(entry.ctx, controller.signal).catch(error => {
+        try { entry.ctx.report('feishu', { state: 'error', detail: String(error) }) } catch { /* Best effort health update. */ }
+      })
       this.track(task)
       this.projectLoops.set(projectId, { ctx: entry.ctx, controller, task })
     }
@@ -278,8 +286,10 @@ export class FeishuIngress {
     for (const consumer of result.consumers) this.botProjects.set(consumer.botKey, consumer.projectIds)
     if (result.conflicts.length) {
       for (const entry of entries.values()) {
-        if (!entry.config) continue
-        try { entry.ctx.report('feishu', { state: 'error', detail: result.conflicts.join('; ') }) } catch { /* Best effort. */ }
+        if (!entry.config || !entry.bot) continue
+        const conflicts = this.router.conflictsFor(feishuBotKey(entry.bot))
+        if (!conflicts.length) continue
+        try { entry.ctx.report('feishu', { state: 'error', detail: conflicts.join('; ') }) } catch { /* Best effort health update. */ }
       }
     }
 
@@ -301,7 +311,9 @@ export class FeishuIngress {
       const controller = new AbortController()
       const task = runSharedConsumer({ cli: spec.cli, bot, signal: controller.signal,
         dispatch: input => this.dispatch(botKey, bot, input),
-        report: value => this.reportBot(botKey, value) }).catch(() => {})
+        report: value => this.reportBot(botKey, value) }).catch(error => {
+        this.reportBot(botKey, { state: 'error', detail: String(error) })
+      })
       this.track(task)
       this.consumers.set(botKey, { cli: spec.cli, botId: bot.botId, appId: bot.appId, controller, task, projectIds: spec.projectIds })
     }

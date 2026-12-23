@@ -117,6 +117,7 @@ interface GithubProjectLoop { ctx: SourceContext; controller: AbortController; t
  */
 export class GithubIngress {
   private readonly loops = new Map<string, GithubProjectLoop>()
+  private readonly contexts = new Map<string, SourceContext>()
   private readonly tasks = new Set<Promise<unknown>>()
   private timer?: ReturnType<typeof setTimeout>
   private refreshing?: Promise<void>
@@ -161,7 +162,12 @@ export class GithubIngress {
   private refresh(): Promise<void> {
     if (this.stopped) return Promise.resolve()
     if (this.refreshing) { this.dirty = true; return this.refreshing }
-    const run = this.recompute().catch(() => { /* Source health entries carry failures; ingress remains available. */ }).finally(() => {
+    const run = this.recompute().catch(error => {
+      const detail = `GitHub ingress refresh failed: ${String(error)}`
+      for (const ctx of this.contexts.values()) {
+        try { ctx.report('github', { state: 'error', detail }) } catch { /* Best effort health update. */ }
+      }
+    }).finally(() => {
       this.refreshing = undefined
       if (this.dirty && !this.stopped) { this.dirty = false; void this.refresh() }
     })
@@ -183,6 +189,8 @@ export class GithubIngress {
       entries.set(project.id, { ctx, enabled })
     }
     if (this.stopped) return
+    this.contexts.clear()
+    for (const [projectId, entry] of entries) this.contexts.set(projectId, entry.ctx)
     for (const [projectId, loop] of [...this.loops]) {
       const entry = entries.get(projectId)
       if (!entry?.enabled || entry.ctx !== loop.ctx || loop.controller.signal.aborted) {

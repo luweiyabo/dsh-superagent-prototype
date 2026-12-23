@@ -74,6 +74,9 @@ function parseChatKey(key: string): ParsedChat {
   return { botKey: key.slice(0, at), chatId: key.slice(at + 1) }
 }
 
+/** Thrown when an entry binding claim or Feishu default conflicts with another project's binding or a DM default rule. */
+export class BindingConflictError extends Error {}
+
 /**
  * Persists the host's authoritative entry bindings in `<stateDir>/entry-bindings.json` (mode 0600, atomic
  * temporary-file rename). Claims validate all keys and cross-project uniqueness before replacing one project's
@@ -139,13 +142,13 @@ export class EntryBindingStore {
     const defaults = { ...this.defaults }
     if (projectId === undefined) {
       const owners = this.directMessageProjects(bot)
-      if (owners.size > 1) throw new Error(`Entry binding conflict: cannot clear the default project for bot ${bot} while multiple projects enable direct messages`)
+      if (owners.size > 1) throw new BindingConflictError(`Entry binding conflict: cannot clear the default project for bot ${bot} while multiple projects enable direct messages`)
       delete defaults[bot]
     } else {
       const id = normalizeProjectId(projectId)
       const owners = this.directMessageProjects(bot)
       if (owners.size > 0 && !owners.has(id)) {
-        throw new Error(`Entry binding conflict: default project ${id} for bot ${bot} does not enable direct messages`)
+        throw new BindingConflictError(`Entry binding conflict: default project ${id} for bot ${bot} does not enable direct messages`)
       }
       defaults[bot] = id
     }
@@ -194,7 +197,7 @@ export class EntryBindingStore {
         const mapKey = `${binding.kind}\0${binding.key}`
         const owner = generic.get(mapKey)
         if (owner !== undefined && owner !== binding.projectId) {
-          throw new Error(`Entry binding conflict: ${binding.kind} ${binding.key} is already bound to project ${owner}`)
+          throw new BindingConflictError(`Entry binding conflict: ${binding.kind} ${binding.key} is already bound to project ${owner}`)
         }
         generic.set(mapKey, binding.projectId)
         continue
@@ -216,16 +219,16 @@ export class EntryBindingStore {
     for (const botKey of botKeys) {
       const wildcardOwners = wildcards.get(botKey) ?? new Set<string>()
       if (wildcardOwners.size > 1) {
-        throw new Error(`Entry binding conflict: Feishu wildcard for bot ${botKey} is bound to multiple projects (${[...wildcardOwners].sort().join(', ')})`)
+        throw new BindingConflictError(`Entry binding conflict: Feishu wildcard for bot ${botKey} is bound to multiple projects (${[...wildcardOwners].sort().join(', ')})`)
       }
       for (const [chatId, owners] of explicit.get(botKey) ?? []) {
         if (owners.size > 1) {
-          throw new Error(`Entry binding conflict: Feishu chat ${botKey}:${chatId} is bound to multiple projects (${[...owners].sort().join(', ')})`)
+          throw new BindingConflictError(`Entry binding conflict: Feishu chat ${botKey}:${chatId} is bound to multiple projects (${[...owners].sort().join(', ')})`)
         }
         const [explicitOwner] = owners
         for (const wildcardOwner of wildcardOwners) {
           if (wildcardOwner !== explicitOwner) {
-            throw new Error(`Entry binding conflict: Feishu chat ${botKey}:${chatId} of project ${explicitOwner} overlaps the wildcard of project ${wildcardOwner}`)
+            throw new BindingConflictError(`Entry binding conflict: Feishu chat ${botKey}:${chatId} of project ${explicitOwner} overlaps the wildcard of project ${wildcardOwner}`)
           }
         }
       }
@@ -233,10 +236,10 @@ export class EntryBindingStore {
       if (dmOwners.size > 0) {
         const fallback = defaults[botKey]
         if (fallback !== undefined && !dmOwners.has(fallback)) {
-          throw new Error(`Entry binding conflict: default project ${fallback} for bot ${botKey} does not enable direct messages`)
+          throw new BindingConflictError(`Entry binding conflict: default project ${fallback} for bot ${botKey} does not enable direct messages`)
         }
         if (dmOwners.size > 1 && fallback === undefined) {
-          throw new Error(`Entry binding conflict: multiple projects enable direct messages for bot ${botKey} without a default project`)
+          throw new BindingConflictError(`Entry binding conflict: multiple projects enable direct messages for bot ${botKey} without a default project`)
         }
       }
     }

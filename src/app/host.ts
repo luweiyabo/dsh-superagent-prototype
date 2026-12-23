@@ -51,7 +51,9 @@ export class HostRuntime extends Service implements SourceHost {
   private readonly cellKindDisposers = new Map<string, Map<string, () => void>>()
   private readonly projectChangedListeners = new Set<() => void>()
   private readonly projectFeishuBots = new Map<string, FeishuBot | undefined>()
+  private readonly pendingSourceSaves = new Map<string, { bindings: EntryBindingInput[]; bot: FeishuBot | undefined }>()
   private readonly cellContexts = new Map<string, { cell: Runtime; kinds: Map<string, SourceContext> }>()
+  private settingsSaveQueue: Promise<void> = Promise.resolve()
   private readonly disposeAgentCreated: () => void
   private readonly disposeSessionCreated: () => void
   private registryStore?: ProjectRegistry
@@ -333,9 +335,13 @@ export class HostRuntime extends Service implements SourceHost {
         validateSourceSave: async (projectId, block, current, candidate, bot) => {
           this.validateSourceSave(projectId, block, current, candidate, bot)
         },
+        settingsNotSaved: (projectId, block) => {
+          this.pendingSourceSaves.delete(this.pendingSourceKey(projectId, block))
+        },
         projectSettingsChanged: (projectId, block, before, after) => {
           this.projectSettingsChanged(projectId, block, before, after)
         },
+        serializeSettingsSave: work => this.withSettingsSaveLock(work),
       },
     }
     const machine: Machine = { ...this.machine, stateDir: registry.stateDirOf(project.id) }
@@ -455,20 +461,27 @@ export class HostRuntime extends Service implements SourceHost {
       const existing = registry.get(projectId)
       if (existing && existing.status === 'archived') {
         const settings = this.readProjectSettings(projectId)
-        const bot = await this.resolveFeishuForSettings(settings)
+        let bot: FeishuBot | undefined
+        try { bot = await this.resolveFeishuForSettings(settings) } catch (error) {
+          throw new Error(`Cannot restore project ${projectId}: Feishu bot resolution failed: ${error instanceof Error ? error.message : String(error)}`,
+            { cause: error })
+        }
         const bindings = this.bindingsForSourceState(projectId, settings, bot)
-        try { this.entryBindings.validate(projectId, bindings) } catch (error) {
-          throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`)
-        }
-        const record = registry.action(projectId, action)
-        try {
-          this.entryBindings.claim(projectId, bindings)
-        } catch (error) {
+        const record = await this.withSettingsSaveLock(async () => {
+          try { this.entryBindings.validate(projectId, bindings) } catch (error) {
+            throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+          const restored = registry.action(projectId, action)
           try {
-            if (this.registryStore?.get(projectId)?.status === 'paused') this.registryStore.action(projectId, 'archive')
-          } catch { /* Best effort rollback to archived. */ }
-          throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`)
-        }
+            this.entryBindings.claim(projectId, bindings)
+          } catch (error) {
+            try {
+              if (this.registryStore?.get(projectId)?.status === 'paused') this.registryStore.action(projectId, 'archive')
+            } catch { /* Best effort rollback to archived. */ }
+            throw new Error(`Cannot restore project ${projectId}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+          return restored
+        })
         this.projectFeishuBots.set(projectId, bot)
         this.notifyProjectsChanged()
         return record
@@ -516,12 +529,25 @@ export class HostRuntime extends Service implements SourceHost {
     const entry = settings.sources.feishu
     if (!entry || entry.enabled === false) return undefined
     const cli = typeof entry.config.cli === 'string' ? entry.config.cli.trim() : ''
-    if (!cli || !this.probe || !this.registryStore) return undefined
+    if (!cli) return undefined
+    if (!this.probe) throw new Error('Host setup probe is unavailable')
+    if (!this.registryStore) throw new Error('HostRuntime is not ready')
     const hostStateDir = this.registryStore.stateDir
     const path = withoutDirectory(process.env.PATH ?? '', workerBin(hostStateDir))
-    try {
-      return await resolveFeishuCapability({ cli, probe: this.probe, path, exclude: workerBin(hostStateDir) })
-    } catch { return undefined }
+    return await resolveFeishuCapability({ cli, probe: this.probe, path, exclude: workerBin(hostStateDir) })
+  }
+
+  /** Serializes project settings saves on the host so validation, persistence and binding commit form one critical section. */
+  private async withSettingsSaveLock<T>(work: () => Promise<T>): Promise<T> {
+    const previous = this.settingsSaveQueue
+    let release!: () => void
+    this.settingsSaveQueue = new Promise<void>(resolve => { release = resolve })
+    await previous.catch(() => { /* Earlier save failures do not block later saves. */ })
+    try { return await work() } finally { release() }
+  }
+
+  private pendingSourceKey(projectId: string, block: string): string {
+    return `${projectId}\0${block}`
   }
 
   /** Full binding set for one project from its registry repository, settings Feishu config, resolved bot, and preserved DSH session bindings. */
@@ -550,21 +576,25 @@ export class HostRuntime extends Service implements SourceHost {
     const record = this.registryStore?.get(projectId)
     if (!record || record.status === 'archived') return
     if (block === 'source:feishu') {
-      this.projectFeishuBots.set(projectId, bot)
       const bindings = this.bindingsForSourceState(projectId, candidate, bot)
       this.entryBindings.validate(projectId, bindings)
+      this.pendingSourceSaves.set(this.pendingSourceKey(projectId, block), { bindings, bot })
     }
   }
 
   private projectSettingsChanged(projectId: string, block: string, _before: Settings, after: Settings): void {
     const record = this.registryStore?.get(projectId)
-    if (!record || record.status === 'archived') return
     if (block === 'source:feishu') {
-      const bot = this.projectFeishuBots.get(projectId)
-      const bindings = this.bindingsForSourceState(projectId, after, bot)
-      try { this.entryBindings.claim(projectId, bindings) } catch (error) {
-        this.ctx.logger.warn('dsh-superagent could not update entry bindings for project %s: %s', projectId, String(error))
-      }
+      const key = this.pendingSourceKey(projectId, block)
+      const pending = this.pendingSourceSaves.get(key)
+      this.pendingSourceSaves.delete(key)
+      if (!record || record.status === 'archived') return
+      if (!pending) throw new Error(`Missing validated Feishu binding reservation for project ${projectId}`)
+      // Never swallow a post-persist claim failure: the host save lock guarantees validation saw the final pre-state.
+      this.entryBindings.claim(projectId, pending.bindings)
+      this.projectFeishuBots.set(projectId, pending.bot)
+    } else if (!record || record.status === 'archived') {
+      return
     }
     if (block === 'source:feishu' || block === 'source:github') this.notifyProjectsChanged()
   }

@@ -82,7 +82,11 @@ export interface SettingsHost {
   readonly reloadCell?: () => void
   /** Optional validation callback run before a settings save persists, such as host-level entry binding conflict checks. */
   readonly validateSettings?: (block: SettingsBlock, current: SettingsValue, candidate: SettingsValue) => void | Promise<void>
-  /** Optional notification after a settings block was persisted, used to refresh host bindings and source ingress. */
+  /** Optional callback clearing validation reservations when a save is rejected, stale or a no-op. */
+  readonly settingsNotSaved?: (block: SettingsBlock) => void
+  /** Optional host-level serialization wrapping one save's validate/check/persist/commit sequence. */
+  readonly serializeSettingsSave?: <T>(work: () => Promise<T>) => Promise<T>
+  /** Optional notification after a settings block was persisted, used to commit bindings and refresh source ingress. */
   readonly settingsSaved?: (block: SettingsBlock, before: SettingsValue, after: SettingsValue) => void
   /** Optional security audit sink; omitted by hosts without an audit log. */
   readonly audit?: (event: Omit<AuditEvent, 'id' | 'at'>) => void
@@ -167,6 +171,11 @@ export class Settings {
    * @throws UserError | z.ZodError when `block` is unknown, the source is not installed, `value` is invalid (such as an `executor` block carrying `paused`, which only `pause` sets), a non-panel `origin` changes panel-only fields, or a role-model or account check fails.
    */
   async save(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin) {
+    if (this.host.serializeSettingsSave) return this.host.serializeSettingsSave(() => this.saveNow(block, value, revision, origin))
+    return this.saveNow(block, value, revision, origin)
+  }
+
+  private async saveNow(block: SettingsBlock, value: unknown, revision: number, origin: SettingsOrigin) {
     const { store, sources, engine, sessions } = this.host
     const stale = () => revision !== store.blockRevision(block)
     if (stale()) throw new SettingsConflict('Settings changed. Reload before saving.')
@@ -185,46 +194,56 @@ export class Settings {
       catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
     rules.guard?.(current, candidate, origin)
-    await this.host.validateSettings?.(block, current, candidate)
-    if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
-    if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
-    // Re-read current settings after async checks in case unrelated blocks were saved concurrently.
-    const old = store.settings()
-    const settings = rules.merge(old, parsed, id)
-    if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
-      const delivery = await sessions.delivery(`settings:${block}`)
-      return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
-    }
-    const restarting = setupChanged(old, settings) || !this.host.setup.configured()
-    const before = policyVersion(old), after = policyVersion(settings)
-    const scope = (version: SettingsValue) => ({
-      scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
-    const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope)
-    const notified = [...effects.keys()]
-    const savedSettings = SettingsSchema.parse(settings)
-    store.atomic(() => {
-      store.saveSettings(savedSettings, { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
-      if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
-      if (before !== after) engine.policyChanged(before, after, effects)
-      if (block === 'operator') {
-        try {
-          this.host.audit?.({ action: 'settings.operator', subject: settings.operatorId, outcome: 'ok',
-            detail: { previous: old.operatorId, operatorId: settings.operatorId, origin } })
-        } catch { /* Audit logging is best effort and must not fail the saved setting. */ }
+    let validated = false
+    try {
+      await this.host.validateSettings?.(block, current, candidate)
+      validated = true
+      if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
+      if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
+      // Re-read current settings after async checks in case unrelated blocks were saved concurrently.
+      const old = store.settings()
+      const settings = rules.merge(old, parsed, id)
+      if (JSON.stringify(SettingsSchema.parse(settings)) === JSON.stringify(old)) {
+        this.host.settingsNotSaved?.(block)
+        validated = false
+        const delivery = await sessions.delivery(`settings:${block}`)
+        return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
       }
-    })
-    this.host.settingsSaved?.(block, old, savedSettings)
-    // Rewrite worker command shims immediately when `blockedCommands` changes.
-    const blocked = settings.executor.blockedCommands
-    const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
-    if (changed) await this.host.setup.blockCommands(blocked)
-    // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
-    const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
-    if (restarting) {
-      if (this.host.reloadCell) this.host.reloadCell()
-      else this.host.setup.restart()
-    } else this.host.requestPass()
-    return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
+      const restarting = setupChanged(old, settings) || !this.host.setup.configured()
+      const before = policyVersion(old), after = policyVersion(settings)
+      const scope = (version: SettingsValue) => ({
+        scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
+      const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope)
+      const notified = [...effects.keys()]
+      const savedSettings = SettingsSchema.parse(settings)
+      store.atomic(() => {
+        store.saveSettings(savedSettings, { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
+        if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
+        if (before !== after) engine.policyChanged(before, after, effects)
+        if (block === 'operator') {
+          try {
+            this.host.audit?.({ action: 'settings.operator', subject: settings.operatorId, outcome: 'ok',
+              detail: { previous: old.operatorId, operatorId: settings.operatorId, origin } })
+          } catch { /* Audit logging is best effort and must not fail the saved setting. */ }
+        }
+      })
+      this.host.settingsSaved?.(block, old, savedSettings)
+      validated = false
+      // Rewrite worker command shims immediately when `blockedCommands` changes.
+      const blocked = settings.executor.blockedCommands
+      const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
+      if (changed) await this.host.setup.blockCommands(blocked)
+      // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
+      const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
+      if (restarting) {
+        if (this.host.reloadCell) this.host.reloadCell()
+        else this.host.setup.restart()
+      } else this.host.requestPass()
+      return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
+    } catch (error) {
+      if (validated) this.host.settingsNotSaved?.(block)
+      throw error
+    }
   }
   /**
    * Pauses or resumes processing (new evaluations, worker dispatch, and channel delivery, while Sources continue recording
