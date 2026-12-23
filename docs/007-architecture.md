@@ -399,6 +399,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 | `src/app/context-governance.ts` | Context budget snapshots, checkpoints, logical/physical Session epochs, and candidate-card backpressure |
 | `src/app/workspaces.ts` | Superagent Workspace registry, lifecycle, isolated state directories, and export/import |
+| `src/app/projects.ts` | The host project registry: project records, canonical root and repository bindings, lifecycle actions, and project state directories |
+| `src/app/host-config.ts` | The host configuration store: global worker limit and budget settings in `host-config.json` |
 | `src/app/intake.ts` | Operator-only Chat Intake sessions, proposals, deterministic confirmation, and idempotent Trigger submission |
 | `src/app/security.ts` | Secret redaction, untrusted-content markers, sanitized errors, and bounded audit log |
 | `src/app/github-diagnostics.ts` | GitHub token scopes, push/notifications mode, rate limits, and network error diagnostics |
@@ -459,6 +461,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/context-governance.spec.ts` | Context snapshots/truncation, checkpoints, Session epoch rollover, and candidate admission |
 | `tests/workspaces.spec.ts` | Workspace registry persistence, isolated directories, lifecycle, export/import, and idempotence |
+| `tests/projects.spec.ts` | Project registry persistence, canonical root matching, root and repository uniqueness, lifecycle, and removal |
+| `tests/host-config.spec.ts` | Host configuration defaults, validation and persistence |
 | `tests/intake.spec.ts` | Chat Intake clarification/proposal/confirmation, idempotency, rejection, receipts and source kind |
 | `tests/github-diagnostics.spec.ts`, `tests/commands-retry.spec.ts` | GitHub scope/header/error parsing and diagnostics; bounded CLI retry/backoff |
 | `tests/security.spec.ts` | Secret redaction, untrusted content marking, error sanitization, audit persistence and configuration |
