@@ -7,6 +7,7 @@ import { ContextGovernor, type ContextKV } from '../src/app/context-governance.t
 import { PROJECT_PRESET } from '../src/app/dsh-sessions.ts'
 import { projectOfSession, roleOfSession } from '../src/app/session-ids.ts'
 import { ROUTER_PRESET } from '../src/app/sessions.ts'
+import { KV } from '../src/kv.ts'
 import { startHostRuntime, type HostRuntimeHost } from './fixtures/host.ts'
 
 const NOW = '2026-02-03T04:05:06.000Z'
@@ -139,12 +140,44 @@ describe('DSH project chat entry', () => {
     expect(host.host.projectSessions.bindSession('session-entry-1', project.rootPath!)).toEqual({
       projectId: project.id, sessionId: 'session-entry-1', role: 'entry',
     })
-    expect(host.host.ensurePrimarySession(project.id)).resolves.toMatchObject({ sessionId: primary.sessionId })
+    await expect(host.host.ensurePrimarySession(project.id)).resolves.toMatchObject({ sessionId: primary.sessionId })
+    expect(host.tools.get('session-entry-1')?.has('orchestrator_eval_read')).not.toBe(true)
     await expect(host.runTool('session-entry-1', 'orchestrator_route', { decisions: [] })).rejects.toThrow(/not registered/i)
     await host.userMessage('session-entry-1', 'e1', '请查看状态')
     const result = await host.runTool('session-entry-1', 'orchestrator_request', {}) as { trigger_id: string }
     expect(cell.store.triggers.get(result.trigger_id)).toMatchObject({ source: 'dsh', actor: { source: 'dsh', id: 'local-operator' },
       meta: { messageId: 'e1' } })
+  })
+
+  it('leaves a standard-preset DSH Session in the project root untouched', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'Standard', rootPath: host.dir('standard') })
+    const cell = await host.host.ensureCell(project.id)
+    await host.host.ensurePrimarySession(project.id)
+    await host.controller.create({ sessionId: 'session-standard-1', cwd: project.rootPath, agentPreset: 'standard' })
+    await host.emitAgentCreated('session-standard-1')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(cell.sessions.sessionRole('session-standard-1')).toBeUndefined()
+    expect(host.tools.get('session-standard-1')?.size ?? 0).toBe(0)
+    expect(host.host.projectSessions.bindSession('session-standard-1', project.rootPath!)).toBeUndefined()
+    expect(host.host.projectSessions.sessionRole('session-standard-1')).toBeUndefined()
+    expect(host.host.entryBindings.find('dsh-session', 'session-standard-1')).toBeUndefined()
+    expect(cell.store.get(KV.dsh.sessions)?.roles['session-standard-1']).toBeUndefined()
+    host.agentPresets.select.mockClear()
+    host.ctx.emit('agent-preset/selected', 'session-standard-1', 'standard')
+    await Promise.resolve()
+    expect(host.agentPresets.select).not.toHaveBeenCalled()
+  })
+
+  it('rejects orchestrator_request when the current turn has no user message', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'No Message', rootPath: host.dir('no-message') })
+    await host.host.ensureCell(project.id)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    await expect(host.runTool(primary.sessionId, 'orchestrator_request', {}))
+      .rejects.toThrow(/no dsh user message|associated/i)
   })
 
   it('keeps the visible project preset when DSH selects another preset before the first turn', async () => {
@@ -186,6 +219,40 @@ describe('DSH project chat entry', () => {
     await host.host.ensurePrimarySession(project.id)
     await cell.outbox.replayPending('dsh')
     expect(textDeliveries()).toHaveLength(1)
+  })
+
+  it('replays a held reply after a direct unarchive of the primary Session', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'Direct Held', rootPath: host.dir('direct-held') })
+    const cell = await host.host.ensureCell(project.id)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    await host.archiveSession(primary.sessionId)
+    cell.outbox.send({ id: 'direct-held-reply', channel: { source: 'dsh', thread: `dsh:${primary.sessionId}`,
+      address: { sessionId: primary.sessionId } }, text: '恢复后发送', kind: 'reply' })
+    await cell.outbox.sent()
+    expect(cell.outbox.status('direct-held-reply')).toBe('pending')
+    await host.unarchiveSession(primary.sessionId)
+    await vi.waitFor(() => expect(cell.outbox.status('direct-held-reply')).toBe('sent'))
+    const deliveries = host.deliveries.mock.calls.map(([delivery]) => delivery)
+      .filter(delivery => delivery.sessionId === primary.sessionId && delivery.text === '恢复后发送')
+    expect(deliveries).toHaveLength(1)
+  })
+
+  it('switches automatically to fallback when the non-archived primary Session was deleted', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'Deleted', rootPath: host.dir('deleted') })
+    const cell = await host.host.ensureCell(project.id)
+    allowManual(cell)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    host.agents.delete(primary.sessionId)
+    host.receiveInCell(project.id, manual('deleted-bg'))
+    await cell.idle()
+    expect(cell.masterId).not.toBe(primary.sessionId)
+    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: cell.masterId, role: 'fallback' })
+    expect(cell.store.triggers.get('deleted-bg')).toBeTruthy()
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === cell.masterId && delivery.text.includes('deleted-bg'))).toBe(true)
   })
 
   it('returns gone for a permanently missing Session', async () => {
@@ -315,6 +382,34 @@ describe('ProjectSessionManager and ContextGovernor', () => {
     await expect(governor.switchActiveSession('   ')).rejects.toThrow()
   })
 
+  it('rejects a handoff to a missing or unavailable target and rolls back a failed activation', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'Fail Handoff', rootPath: host.dir('fail-handoff') })
+    const cell = await host.host.ensureCell(project.id)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    const leaseBefore = host.host.projectSessions.lease(project.id)!
+    const sessionsBefore = structuredClone(cell.store.get(KV.dsh.sessions))
+    await expect(host.host.projectSessions.handoff(project.id, { sessionId: 'ghost', role: 'fallback' }))
+      .rejects.toThrow(/not available|missing|unknown/i)
+    expect(host.host.projectSessions.lease(project.id)).toEqual(leaseBefore)
+    expect(cell.store.get(KV.dsh.sessions)).toEqual(sessionsBefore)
+    expect(host.host.projectSessions.sessionRole('ghost')).toBeUndefined()
+    expect(cell.sessions.sessionRole('ghost')).toBeUndefined()
+
+    await host.controller.create({ sessionId: 'session-seed-fail', cwd: project.rootPath, agentPreset: PROJECT_PRESET })
+    const prompt = vi.spyOn(cell.sessions, 'prompt').mockRejectedValueOnce(new Error('seed prompt failed'))
+    await expect(host.host.projectSessions.handoff(project.id, { sessionId: 'session-seed-fail', role: 'fallback' }))
+      .rejects.toThrow('seed prompt failed')
+    prompt.mockRestore()
+    expect(host.host.projectSessions.lease(project.id)).toEqual(leaseBefore)
+    expect(cell.masterId).toBe(primary.sessionId)
+    expect(cell.contextGovernor.session().physicalSessionId).toBe(primary.sessionId)
+    expect(cell.store.get(KV.dsh.sessions)).toEqual(sessionsBefore)
+    expect(host.host.projectSessions.sessionRole('session-seed-fail')).toBeUndefined()
+    expect(cell.sessions.sessionRole('session-seed-fail')).toBeUndefined()
+  })
+
   it('keeps the logical master identity stable across primary to fallback and back handoffs', async () => {
     h = await startHostRuntime()
     const host = h
@@ -343,5 +438,18 @@ describe('ProjectSessionManager and ContextGovernor', () => {
     const fallback = await host.host.ensureFallback(project.id)
     expect(host.sessionHeaders.get(fallback)).toMatchObject({ cwd: host.registry.stateDirOf(project.id), agentPreset: ROUTER_PRESET })
     expect(roleOfSession(fallback)).toBe('fallback')
+  })
+
+  it('keeps PROJECT_PRESET on a project-cell default primary while legacy main stays on ROUTER_PRESET', async () => {
+    h = await startHostRuntime()
+    const host = h
+    host.registry.create({ id: 'default', name: 'Default', rootPath: host.dir('default-main') })
+    const cell = await host.host.ensureCell('default')
+    const primary = await host.host.ensurePrimarySession('default')
+    expect(host.sessionHeaders.get(primary.sessionId)).toMatchObject({ agentPreset: PROJECT_PRESET })
+    host.agentPresets.select.mockClear()
+    host.ctx.emit('agent-preset/selected', primary.sessionId, 'standard')
+    await vi.waitFor(() => expect(host.agentPresets.select).toHaveBeenCalledWith(host.agents.get(primary.sessionId), PROJECT_PRESET))
+    expect(cell.masterId).toBe(primary.sessionId)
   })
 })

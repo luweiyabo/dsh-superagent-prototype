@@ -107,7 +107,7 @@ export class ProjectSessionManager {
   async replayPending(projectId: string): Promise<number> {
     const cell = this.host.cell(projectId)
     if (!cell) return 0
-    try { return await cell.outbox.replayPending('dsh') } catch (error) {
+    try { return await cell.outbox.replayPending('dsh', 100) } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not replay held dsh replies for project %s: %s', projectId, String(error))
       return 0
     }
@@ -260,14 +260,13 @@ export class ProjectSessionManager {
     }
     if (parsed === 'worker') return undefined
     if (this.pendingBrain.has(projectId)) return undefined
+    if (state.roles[sessionId] === 'entry') {
+      this.bound.set(sessionId, { projectId, role: 'entry' })
+      return { projectId, sessionId, role: 'entry' }
+    }
     const agent = this.ctx.agents.get(sessionId as SessionId)
     const preset = agent?.session?.header?.agentPreset
-    const project = (() => { try { return this.host.registry.get(projectId) } catch { return undefined } })()
-    const inRoot = !!project?.rootPath && (() => {
-      const root = this.canonical(project.rootPath), candidate = this.canonical(cwd)
-      return candidate === root || candidate.startsWith(`${root}${sep}`)
-    })()
-    if (parsed === 'entry' || preset === PROJECT_PRESET || inRoot) {
+    if (parsed === 'entry' || preset === PROJECT_PRESET) {
       if (!state.entries.includes(sessionId)) state.entries.push(sessionId)
       state.roles[sessionId] = 'entry'
       this.saveSessionsState(cell, state)
@@ -328,6 +327,18 @@ export class ProjectSessionManager {
     }
   }
 
+  private assignBrainSession(state: StoredProjectSessions, role: 'primary' | 'fallback', sessionId: string): void {
+    const previous = role === 'primary' ? state.primary : state.fallback
+    if (previous && previous !== sessionId) {
+      delete state.roles[previous]
+      state.entries = state.entries.filter(id => id !== previous)
+    }
+    if (role === 'primary') state.primary = sessionId
+    else state.fallback = sessionId
+    state.entries = state.entries.filter(id => id !== sessionId)
+    state.roles[sessionId] = role
+  }
+
   private async createPrimarySession(cell: Runtime, projectId: string, projectName: string, rootPath: string,
     workspace: DshWorkspaceLike, requested: string): Promise<string> {
     this.pendingBrain.add(projectId)
@@ -348,9 +359,7 @@ export class ProjectSessionManager {
       cell.sessions.setSessionRole(actual, 'primary')
       await cell.sessions.ensure(actual, rootPath, `${projectName} 项目对话`, 'orchestrator', PROJECT_PRESET)
       const state = this.sessionsState(cell)
-      state.primary = actual
-      state.entries = state.entries.filter(id => id !== actual)
-      state.roles[actual] = 'primary'
+      this.assignBrainSession(state, 'primary', actual)
       this.saveSessionsState(cell, state)
       this.bindEntryBinding(projectId, actual)
       return actual
@@ -368,9 +377,7 @@ export class ProjectSessionManager {
       cell.sessions.setSessionRole(actual, 'fallback')
       await cell.sessions.ensure(actual, stateDir, 'dsh-superagent fallback brain', 'orchestrator', ROUTER_PRESET)
       const state = this.sessionsState(cell)
-      state.fallback = actual
-      state.entries = state.entries.filter(id => id !== actual)
-      state.roles[actual] = 'fallback'
+      this.assignBrainSession(state, 'fallback', actual)
       this.saveSessionsState(cell, state)
       this.bindEntryBinding(projectId, actual)
       return actual
@@ -395,8 +402,11 @@ export class ProjectSessionManager {
     const sessionId = target.sessionId.trim()
     if (!sessionId) throw new Error('Brain handoff target sessionId must not be empty')
     if (target.role !== 'primary' && target.role !== 'fallback') throw new Error(`Invalid brain role: ${String(target.role)}`)
+    if (!await this.isAvailable(sessionId)) throw new Error(`Brain handoff target Session is not available: ${sessionId}`)
     const previousLease = cell.store.get(KV.dsh.lease)
     const previousSession = cell.contextGovernor.session()
+    const previousSessionsState = this.sessionsState(cell)
+    const previousBound = this.bound.get(sessionId)
     const oldActive = previousLease?.activeSessionId ?? previousSession.physicalSessionId
     if (previousLease && previousLease.activeSessionId === sessionId && previousSession.physicalSessionId === sessionId
       && previousLease.role === target.role) {
@@ -422,10 +432,7 @@ export class ProjectSessionManager {
       cell.store.atomic(() => {
         cell.store.set(KV.dsh.lease, lease)
         const state = this.sessionsState(cell)
-        if (target.role === 'primary') state.primary = sessionId
-        else state.fallback = sessionId
-        state.entries = state.entries.filter(id => id !== sessionId)
-        state.roles[sessionId] = target.role
+        this.assignBrainSession(state, target.role, sessionId)
         cell.store.set(KV.dsh.sessions, state)
       })
       try {
@@ -439,8 +446,14 @@ export class ProjectSessionManager {
         cell.store.atomic(() => {
           if (previousLease) cell.store.set(KV.dsh.lease, previousLease)
           else cell.store.delete(KV.dsh.lease)
+          cell.store.set(KV.dsh.sessions, clone(previousSessionsState))
         })
         cell.contextGovernor.restoreSession(previousSession)
+        if (previousBound) this.bound.set(sessionId, previousBound)
+        else this.bound.delete(sessionId)
+        const previousRole = previousBound?.role ?? previousSessionsState.roles[sessionId]
+        if (previousRole) cell.sessions.setSessionRole(sessionId, previousRole)
+        else cell.sessions.clearSessionRole(sessionId)
         throw error
       }
       try {
@@ -524,7 +537,7 @@ export class ProjectSessionManager {
       }
       try { await this.registry()?.archiveSession?.(oldFallback, { stopActivity: true }) } catch { /* Best effort retirement of the old fallback brain. */ }
     }
-    try { await cell.outbox.replayPending('dsh') } catch (error) {
+    try { await cell.outbox.replayPending('dsh', 100) } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not replay held dsh replies for project %s: %s', projectId, String(error))
     }
     return { sessionId, created }
@@ -637,7 +650,8 @@ export class ProjectSessionManager {
     const current = state.currentTurn
     const assigned = turn ?? existing?.turn ?? current
     state.messages[messageId] = { messageId, text, at: existing?.at ?? now(),
-      ...(seq !== undefined ? { seq } : {}), ...(assigned !== undefined ? { turn: assigned } : {}) }
+      ...(seq !== undefined ? { seq } : existing?.seq !== undefined ? { seq: existing.seq } : {}),
+      ...(assigned !== undefined ? { turn: assigned } : {}) }
     if (seq !== undefined) state.nextSeq = Math.max(state.nextSeq, seq + 1)
     if (assigned !== undefined) this.associate(state, messageId, assigned)
     if (turn !== undefined && (state.currentTurn === undefined || turn > state.currentTurn)) state.currentTurn = turn

@@ -68,13 +68,22 @@ export class Outbox implements OutboxPort {
   /**
    * Re-queues pending receipts for `source` (or all pending receipts when omitted) immediately, for example after a
    * held DSH Session is restored. Replaying is idempotent by message ID and returns how many receipts were retried.
+   * Waiting for delivery is bounded so a slow unrelated reply cannot block the caller indefinitely.
    */
-  async replayPending(source?: string): Promise<number> {
+  async replayPending(source?: string, timeoutMs = 1000): Promise<number> {
     const { store, effects } = this.host
     const waiting = store.receipts.waiting().filter(receipt => source === undefined || receipt.channel.source === source)
     if (!waiting.length) return 0
     store.atomic(() => { for (const receipt of waiting) effects.enqueue('reply', receipt.id, {}) })
-    await effects.idle('reply')
+    const idle = effects.idle('reply')
+    if (timeoutMs <= 0) { void idle.catch(() => { /* Delivery reports its own failures through health/receipts. */ }); return waiting.length }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([idle, new Promise<void>(resolve => {
+        timer = setTimeout(resolve, timeoutMs)
+        timer.unref?.()
+      })])
+    } finally { if (timer) clearTimeout(timer) }
     return waiting.length
   }
   private async deliver(id: string): Promise<void> {
@@ -88,7 +97,10 @@ export class Outbox implements OutboxPort {
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
     const result = await sources.send(receipt, commands)
     if (result === 'waiting') throw new Later('The Source is not installed')
-    if (result === 'held') throw new Later('The message is held until its conversation is available')
+    if (result === 'held') {
+      store.receipts.markHeld(receipt.id)
+      throw new Later('The message is held until its conversation is available')
+    }
     store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
   }
 }

@@ -48,8 +48,6 @@ import type { WorkerScheduler } from './worker-scheduler.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
-import type { SessionRole } from './session-ids.ts'
-import type { ProjectSessionBinding } from './dsh-sessions.ts'
 import { Settings } from './settings.ts'
 import { projectOperatorId, withDshOperator } from './operator.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -107,8 +105,6 @@ export interface ProjectCellOptions {
       checkLease(sessionId: string): void
       runWithLease<T>(sessionId: string, work: () => T | Promise<T>): Promise<T>
       ensureBrain(projectId: string): Promise<void>
-      bindSession(sessionId: string, cwd: string): ProjectSessionBinding | undefined
-      sessionRole(sessionId: string): SessionRole | undefined
     }
   }
 }
@@ -386,11 +382,11 @@ export class Runtime implements SourceHost {
         governance: { snapshot: () => runtime.snapshotContext(), session: () => runtime.contextGovernor.session(),
           checkpoints: () => runtime.contextGovernor.checkpoints(), pendingCandidates: () => runtime.contextGovernor.pendingCandidates() } }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'),
-        get masterId() { return runtime.masterId }, projectId: this.project.id,
+        get masterId() { return runtime.masterId }, projectId: this.project.id, projectCell: this.cellMode,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket, role) => ticket ? executorTools(this.toolHost, ticket)
-          : role === 'entry' ? entryTools(this.toolHost, agent) : mainTools(this.toolHost, agent, role) })
+          : role === 'entry' ? entryTools(this.toolHost, agent) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, audit: event => { security.audit(event) }, requestPass: () => { this.passes.request() },
@@ -557,7 +553,7 @@ export class Runtime implements SourceHost {
   get masterId(): string { return this.contextGovernor ? this.contextGovernor.session().physicalSessionId : this.logicalMasterId }
   /** Pending outbound dsh replies currently held because their target DSH Session is unavailable/archived. */
   heldReplies(): { id: string; sessionId: string; thread: string; text: string; kind: string }[] {
-    return this.store.receipts.waiting().filter(receipt => receipt.channel.source === 'dsh').map(receipt => ({
+    return this.store.receipts.waiting().filter(receipt => receipt.channel.source === 'dsh' && receipt.held !== undefined).map(receipt => ({
       id: receipt.id, sessionId: receipt.channel.address.sessionId ?? '', thread: receipt.channel.thread,
       text: receipt.text, kind: receipt.kind,
     }))

@@ -10,7 +10,6 @@ import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import type { Sessions } from '../sessions.ts'
-import type { SessionRole } from '../session-ids.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { orchestratorRequestTool, type ProjectRequestHost } from './project.ts'
@@ -194,7 +193,7 @@ function routeTool(host: MainToolsHost): Tool {
   })
 }
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
-export function mainTools(host: MainToolsHost, agent: Agent, _role?: SessionRole): Tool[] {
+export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const tools: Tool[] = [
     mainReadTool(host),
     orchestratorRequestTool(host.project, agent),
@@ -331,5 +330,5 @@ export function mainTools(host: MainToolsHost, agent: Agent, _role?: SessionRole
 
 /** Builds an entry project chat Session's restricted tools: request, read and status only, with no routing/decision tools. */
 export function entryTools(host: MainToolsHost, agent: Agent): Tool[] {
-  return [orchestratorRequestTool(host.project, agent), mainReadTool(host), ticketStatusTool(host), evalReadTool(host, agent)]
+  return [orchestratorRequestTool(host.project, agent), mainReadTool(host), ticketStatusTool(host)]
 }

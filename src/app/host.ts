@@ -379,8 +379,6 @@ export class HostRuntime extends Service implements SourceHost {
           checkLease: sessionId => this.projectSessions.checkLease(sessionId),
           runWithLease: <T>(sessionId: string, work: () => T | Promise<T>) => this.projectSessions.runWithLease(sessionId, work),
           ensureBrain: projectId => this.projectSessions.ensureBrain(projectId),
-          bindSession: (sessionId, cwd) => this.projectSessions.bindSession(sessionId, cwd),
-          sessionRole: sessionId => this.projectSessions.sessionRole(sessionId),
         },
       },
     }

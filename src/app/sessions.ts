@@ -34,6 +34,8 @@ export interface SessionsHost {
   readonly lifetime: AbortSignal
   /** Project namespace of this cell's Sessions; omitted means the legacy default project. */
   readonly projectId?: string
+  /** Whether this is a project cell (including a default project cell) rather than a legacy single-project Runtime. */
+  readonly projectCell?: boolean
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
@@ -152,6 +154,8 @@ export class Sessions implements SessionRoleHost {
   }
   /** Explicitly assigns a role to a Session managed by this cell. */
   setSessionRole(sessionId: string, role: SessionRole): void { this.roles.set(sessionId, role) }
+  /** Clears an explicitly assigned role, falling back to ID inference. */
+  clearSessionRole(sessionId: string): void { this.roles.delete(sessionId) }
   /** Resolves a Session's role within this cell, or undefined when it belongs to another project or is unmanaged. */
   sessionRole(sessionId: string): SessionRole | undefined {
     const explicit = this.roles.get(sessionId)
@@ -321,9 +325,9 @@ export class Sessions implements SessionRoleHost {
       binding.disposers.push(agent.ctx.tools.register(definition as never))
     }
   }
-  /** The preset each role keeps when DSH selects another preset for it; legacy default main stays on the router preset. */
+  /** The preset each role keeps when DSH selects another preset for it; only legacy non-cell main stays on the router preset. */
   private presetForRole(role: SessionRole | undefined, ticketId: string | undefined): string | undefined {
-    if (role === 'primary') return this.projectId === 'default' ? ROUTER_PRESET : PROJECT_PRESET
+    if (role === 'primary') return this.host.projectCell ? PROJECT_PRESET : ROUTER_PRESET
     if (role === 'entry') return PROJECT_PRESET
     if (role === 'fallback') return ROUTER_PRESET
     if (role === 'worker' && ticketId && this.host.store.tickets.get(ticketId)) return WORKER_PRESET
