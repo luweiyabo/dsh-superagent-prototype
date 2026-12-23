@@ -78,6 +78,8 @@ export interface SettingsHost {
   readonly sourceHost: SourceHost
   /** Setup state, account/command checks, and restart trigger when setup-read fields change. */
   readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
+  /** Optional cell-mode reload callback; when present, setup-read changes reload the cell instead of restarting the plugin. */
+  readonly reloadCell?: () => void
   /** Optional security audit sink; omitted by hosts without an audit log. */
   readonly audit?: (event: Omit<AuditEvent, 'id' | 'at'>) => void
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
@@ -153,7 +155,8 @@ export class Settings {
   /**
    * Validates and saves one settings block against its `revision`; a no-op save records no new revision, a changed policy
    * version notifies affected open tickets, and changing a setup-read field (`SETUP_FIELDS`, such as an account CLI) or any
-   * change saved while waiting for setup (`!this.host.setup.configured()`) restarts `dsh-superagent` so setup runs again.
+   * change saved while waiting for setup (`!this.host.setup.configured()`) reloads the cell through `reloadCell` when
+   * provided, or otherwise restarts `dsh-superagent` so setup runs again.
    * @param origin - Caller origin; restricts execution-environment and account-CLI changes to `'panel'` (a guardrail against prompt-injected tool calls, not an OS security boundary, since agents run shell commands; `origin` has no default so no caller receives panel privileges implicitly).
    * @returns Save outcome with the block's current `revision`, whether `policy_changed`, whether `restarting`, and `context_delivery` status (`'injected'` or `'pending'`).
    * @throws SettingsConflict when `block`'s revision changed before or during validation checks.
@@ -210,8 +213,10 @@ export class Settings {
     if (changed) await this.host.setup.blockCommands(blocked)
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
-    if (restarting) this.host.setup.restart()
-    else this.host.requestPass()
+    if (restarting) {
+      if (this.host.reloadCell) this.host.reloadCell()
+      else this.host.setup.restart()
+    } else this.host.requestPass()
     return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
   }
   /**

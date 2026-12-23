@@ -83,41 +83,64 @@ function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
   const result = schema.safeParse(value)
   return result.success ? result.data : undefined
 }
-/** Verify the agent's GitHub CLI identity and push access to the configured repository. */
-export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
-  const { stateDir } = machine
-  const accounts = GithubAccountsSchema.parse(github ?? {})
-  const remote = accounts.repository
-  if (!remote) throw new SetupError('repositoryUnset')
-  if (!accounts.cli) throw new SetupError('agentCliUnset')
+/** Resolved GitHub capability: an absolute CLI path, account identity and canonical repository name. */
+export interface GithubResolution {
+  cli: string
+  login: string
+  noreply: string
+  repository: string
+}
+/**
+ * Verify a GitHub CLI account and push access to an authoritative repository, using an explicit CLI path search path and probe.
+ * Throws `SetupError` for setup failures; the caller supplies the authoritative repository rather than reading Source configuration.
+ */
+export async function resolveGithubCapability(options: { repository?: string; cli?: string; probe: Probe; path?: string; exclude?: string }):
+Promise<GithubResolution> {
+  const repository = options.repository?.trim() ?? ''
+  const cliName = options.cli?.trim() ?? ''
+  if (!repository) throw new SetupError('repositoryUnset')
+  if (!cliName) throw new SetupError('agentCliUnset')
   let cli: string
-  try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('agentCliMissing', { output: reason(error) }) }
-  const text = await probe([cli, 'api', 'user']).catch((error: unknown) => { throw new SetupError('agentCliSignedOut', { output: reason(error) }) })
+  try { cli = executable(cliName, options.path ?? process.env.PATH ?? '', options.exclude) } catch (error) {
+    throw new SetupError('agentCliMissing', { output: reason(error) })
+  }
+  const text = await options.probe([cli, 'api', 'user']).catch((error: unknown) => {
+    throw new SetupError('agentCliSignedOut', { output: reason(error) })
+  })
   const agent = parsed(GithubUser, text)
   if (!agent) throw new SetupError('agentCliNoAccount')
   // Use the canonical repository name returned by GitHub so renamed repositories match incoming notifications.
-  const access = parsed(RepositoryAccess, await probe([cli, 'api', `repos/${remote}`, '--jq', '{name: .full_name, push: .permissions.push}']).catch((error: unknown) => {
-    throw new SetupError('repositoryUnreadable', { account: agent.login, repository: remote, output: reason(error) })
-  }))
-  if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
-  const repository = access.name
-  if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
-  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+  const access = parsed(RepositoryAccess, await options.probe([cli, 'api', `repos/${repository}`, '--jq', '{name: .full_name, push: .permissions.push}'])
+    .catch((error: unknown) => {
+      throw new SetupError('repositoryUnreadable', { account: agent.login, repository, output: reason(error) })
+    }))
+  if (!access) throw new SetupError('repositoryUnreported', { repository })
+  const canonical = access.name
+  if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository: canonical })
+  return { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com`, repository: canonical }
+}
+/** Verify the agent's GitHub CLI identity and push access to the configured repository. */
+export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
+  const accounts = GithubAccountsSchema.parse(github ?? {})
+  const resolved = await resolveGithubCapability({
+    repository: accounts.repository, cli: accounts.cli, probe, path, exclude: workerBin(machine.stateDir),
+  })
+  return { ...machine, repository: resolved.repository, github: { cli: resolved.cli, login: resolved.login, noreply: resolved.noreply } }
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })
 const BotInfo = z.object({ bot: z.object({ open_id: z.string().regex(/^ou_[A-Za-z0-9]+$/), app_name: z.string().default('') }) })
 /**
- * Verify that the configured Feishu CLI is authenticated as a bot and restricted to strict mode `bot`.
+ * Verify a Feishu bot CLI using an explicit path search path and probe, returning `undefined` when no CLI is configured.
  * Workers invoke this CLI as `lark-cli`, so a CLI that also permits a user identity would let workers act as that user.
  */
-export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<FeishuBot | undefined> {
-  const { cli: name } = FeishuBotSchema.parse(feishu ?? {})
+export async function resolveFeishuCapability(options: { cli?: string; probe: Probe; path?: string; exclude?: string }): Promise<FeishuBot | undefined> {
+  const name = options.cli?.trim() ?? ''
   if (!name) return undefined
   const fail = (error: unknown): never => { throw error instanceof SetupError ? error : new SetupError('feishuCliFailed', { output: reason(error) }) }
   let cli = ''
-  try { cli = executable(name, path, workerBin(machine.stateDir)) } catch (error) { fail(error) }
-  const run = (...args: string[]): Promise<string> => probe(['env', 'LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1', 'LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1', cli, ...args]).catch(fail)
+  try { cli = executable(name, options.path ?? process.env.PATH ?? '', options.exclude) } catch (error) { fail(error) }
+  const run = (...args: string[]): Promise<string> => options.probe(['env', 'LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1', 'LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1', cli, ...args]).catch(fail)
   const text = await run('auth', 'status')
   const status = parsed(AuthStatus, text.slice(text.indexOf('{')))
   if (!status) return fail(new SetupError('feishuNoApp'))
@@ -128,4 +151,13 @@ export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe:
   const info = parsed(BotInfo, (await run('api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'ndjson')).split('\n')[0] ?? '')
   if (!info) return fail(new SetupError('feishuNoBot'))
   return { cli, appId: status.appId, brand: status.brand, botId: info.bot.open_id, name: info.bot.app_name }
+}
+/**
+ * Verify that the configured Feishu CLI is authenticated as a bot and restricted to strict mode `bot`.
+ * Workers invoke this CLI as `lark-cli`, so a CLI that also permits a user identity would let workers act as that user.
+ */
+export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<FeishuBot | undefined> {
+  const { cli: name } = FeishuBotSchema.parse(feishu ?? {})
+  if (!name) return undefined
+  return resolveFeishuCapability({ cli: name, probe, path, exclude: workerBin(machine.stateDir) })
 }
