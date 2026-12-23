@@ -117,6 +117,24 @@ function isSameOrWithin(root: string, candidate: string): boolean {
   return root === candidate || isWithin(root, candidate)
 }
 
+/** Rejects candidate project paths that overlap or nest inside another stored project's root, execution root, or managed checkout. */
+function assertPathsDisjoint(host: string, projectId: string, paths: { rootPath?: string; executionRoot: string; managedCheckout: string }): void {
+  const index = readIndexFile(host)
+  const candidates = [paths.rootPath, paths.executionRoot, paths.managedCheckout].filter((path): path is string => path !== undefined)
+  for (const other of index.projects) {
+    if (other.projectId === projectId) continue
+    const others = [other.rootPath, other.executionRoot, other.managedCheckout]
+      .filter((path): path is string => typeof path === 'string' && path.length > 0)
+    for (const candidate of candidates) {
+      for (const existing of others) {
+        if (isSameOrWithin(existing, candidate) || isSameOrWithin(candidate, existing)) {
+          throw new Error(`Project ${projectId} path ${candidate} overlaps project ${other.projectId} path ${existing}`)
+        }
+      }
+    }
+  }
+}
+
 function indexPath(hostStateDir: string): string {
   return join(hostStateDir, INDEX_FILENAME)
 }
@@ -570,6 +588,19 @@ export class ProjectEnvironmentStore {
     return withHostStateMutation(this.hostStateDir, () => this.writeUnlocked(input))
   }
 
+  /** Validates candidate paths against other stored project environments without writing any state. */
+  validate(input: Pick<ProjectEnvironmentInput, 'projectId' | 'rootPath' | 'executionRoot' | 'managedCheckout'>): void {
+    if (!input || typeof input !== 'object') throw new Error('Invalid project environment')
+    validateProjectId(input.projectId)
+    if (typeof input.executionRoot !== 'string' || !input.executionRoot.trim()) throw new Error('executionRoot is required')
+    const rootPath = input.rootPath === undefined ? undefined : canonicalLoose(input.rootPath)
+    const executionRoot = canonicalLoose(input.executionRoot)
+    const managedCheckout = canonicalLoose(input.managedCheckout ?? join(this.hostStateDir, 'projects', input.projectId, 'repo'))
+    assertPathsDisjoint(this.hostStateDir, input.projectId, {
+      ...(rootPath !== undefined ? { rootPath } : {}), executionRoot, managedCheckout,
+    })
+  }
+
   private async writeUnlocked(input: ProjectEnvironmentInput): Promise<void> {
     if (!input || typeof input !== 'object') throw new Error('Invalid project environment')
     validateProjectId(input.projectId)
@@ -597,19 +628,9 @@ export class ProjectEnvironmentStore {
 
     // Check overlaps before creating anything so a refused update leaves existing projects and directories untouched.
     const index = readIndexFile(host)
-    const candidates = [rootPath, executionRoot, managedCheckout].filter((path): path is string => path !== undefined)
-    for (const other of index.projects) {
-      if (other.projectId === input.projectId) continue
-      const others = [other.rootPath, other.executionRoot, other.managedCheckout]
-        .filter((path): path is string => typeof path === 'string' && path.length > 0)
-      for (const candidate of candidates) {
-        for (const existing of others) {
-          if (isSameOrWithin(existing, candidate) || isSameOrWithin(candidate, existing)) {
-            throw new Error(`Project ${input.projectId} path ${candidate} overlaps project ${other.projectId} path ${existing}`)
-          }
-        }
-      }
-    }
+    assertPathsDisjoint(host, input.projectId, {
+      ...(rootPath !== undefined ? { rootPath } : {}), executionRoot, managedCheckout,
+    })
 
     const environment: ProjectEnvironment = {
       projectId: input.projectId,

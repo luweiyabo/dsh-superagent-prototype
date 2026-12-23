@@ -498,6 +498,14 @@ export class HostRuntime extends Service implements SourceHost {
         validateSourceSave: async (projectId, block, current, candidate, bot) => {
           this.validateSourceSave(projectId, block, current, candidate, bot)
         },
+        validateProjectSettings: (projectId, block, _current, candidate) => {
+          if (block !== 'executor') return
+          const registry = this.registryStore
+          if (!registry) return
+          this.validateProjectPaths(projectId, {
+            executionRoot: candidate.executor.directory || join(registry.stateDirOf(projectId), 'work'),
+          })
+        },
         settingsNotSaved: (projectId, block) => {
           this.pendingSourceSaves.delete(this.pendingSourceKey(projectId, block))
         },
@@ -1003,6 +1011,23 @@ export class HostRuntime extends Service implements SourceHost {
     const project = this.registry.get(projectId)
     if (!project) throw new Error(`Unknown project: ${projectId}`)
     await this.ensureProjectBootstrap(project)
+  }
+
+  /** Validates candidate project root/execution root paths against every other stored project environment without writing state. */
+  validateProjectPaths(projectId: string, options: { rootPath?: string | undefined; executionRoot?: string | undefined } = {}): void {
+    const registry = this.registryStore
+    if (!registry || !this.environments) throw new Error('HostRuntime is not ready')
+    const record = registry.get(projectId)
+    if (!record) throw new Error(`Unknown project: ${projectId}`)
+    const settings = this.readProjectSettings(projectId)
+    const rootPath = 'rootPath' in options ? options.rootPath : record.rootPath
+    const executionRoot = options.executionRoot ?? (settings.executor.directory || join(registry.stateDirOf(projectId), 'work'))
+    this.environments.validate({
+      projectId,
+      ...(rootPath !== undefined ? { rootPath } : {}),
+      executionRoot,
+      managedCheckout: join(registry.stateDir, 'projects', projectId, 'repo'),
+    })
   }
 
   /** Writes the current project environment (root, execution root, CLIs, blocked commands, managed checkout) and refreshes the host dispatcher. */

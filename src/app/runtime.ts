@@ -95,6 +95,8 @@ export interface ProjectCellOptions {
     /** Validates and reserves host-level entry bindings for a candidate project settings save before it is persisted. */
     validateSourceSave?: (projectId: string, block: SettingsBlock, current: PolicySettings, candidate: PolicySettings,
       feishuBot: FeishuBot | undefined) => void | Promise<void>
+    /** Validates host-level invariants of a candidate project settings save, such as non-overlapping execution roots. */
+    validateProjectSettings?: (projectId: string, block: SettingsBlock, current: PolicySettings, candidate: PolicySettings) => void | Promise<void>
     /** Clears a pending source-save reservation when validation, an account check, staleness or a no-op rejects the save. */
     settingsNotSaved?: (projectId: string, block: SettingsBlock) => void
     /** Commits reserved bindings and refreshes ingress/environment after a project settings block was persisted. */
@@ -411,9 +413,13 @@ export class Runtime implements SourceHost {
             const bot = block === 'source:feishu' ? await this.setup.resolveFeishuBot?.(candidate) : undefined
             try {
               await cellOptions.host.validateSourceSave?.(this.project.id, block, current, candidate, bot)
+              await cellOptions.host.validateProjectSettings?.(this.project.id, block, current, candidate)
             } catch (error) {
               if (error instanceof BindingConflictError) {
                 throw new UserError('bindingConflict', { detail: error.message.replace(/^Entry binding conflict:\s*/i, '') })
+              }
+              if (error instanceof Error && /overlap/i.test(error.message)) {
+                throw new UserError('environmentOverlap', { detail: error.message })
               }
               throw error
             }

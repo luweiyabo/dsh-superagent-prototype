@@ -37,6 +37,7 @@ export const USER_ERRORS = {
   panelOnlyEnvironment: ['refused', 'The execution environment (ticket directory, prepare command, blocked commands) can only be changed in the management panel'],
   panelOnlyAccounts: ['refused', 'Source fields that setup reads, such as account CLIs, can only be changed in the management panel'],
   bindingConflict: ['refused', 'Entry binding conflict: {detail}'],
+  environmentOverlap: ['refused', 'Project execution environment overlaps another project: {detail}'],
   repositoryReadOnly: ['refused', 'The repository is fixed by the host project registry and read-only: {repository}'],
   setupComplete: ['refused', 'Setup is complete'],
   modelUnavailable: ['refused', 'The {block} model is not available: {error}'],

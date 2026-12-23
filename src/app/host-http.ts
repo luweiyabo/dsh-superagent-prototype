@@ -193,6 +193,7 @@ function hostRoutes(host: HostRuntime): HostRouteTable {
       if ('weight' in raw) patch.weight = raw.weight === null ? undefined : raw.weight
       if ('metadata' in raw) patch.metadata = raw.metadata === null ? undefined : raw.metadata
       if ('repository' in raw) registry(() => validateRepositoryBinding(host, id, patch.repository))
+      if ('rootPath' in raw && patch.rootPath !== undefined) registry(() => host.validateProjectPaths(id, { rootPath: patch.rootPath }))
       const hadCell = host.cell(id) !== undefined
       const updated = registry(() => host.registry.update(id, patch))
       if ('rootPath' in raw) await registryAsync(() => host.syncProjectEnvironment(id))
