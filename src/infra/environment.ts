@@ -3,7 +3,7 @@
  * Variables read by workers avoid `KEY|PASSWORD|SECRET|TOKEN` in their names because DSH strips credential-shaped variables from child environments.
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
-import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
 import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
@@ -11,15 +11,15 @@ import type { Deployment } from '../deployment.ts'
 import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
 
-const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
+export const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
 /** Markers of files written under the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), which `dsh-superagent` owns and replaces too. */
 const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Written by ${name} on every start; edits are lost.`)
 /** Commands workers need, which `blockedCommands` cannot block: the shims and git. */
 export const WORKER_COMMANDS: readonly string[] = ['gh', 'git', 'lark-cli']
 export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bin')
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
-const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
-const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
+export const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
+export const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
 
 export function sameDirectory(a: string, b: string): boolean {
@@ -57,18 +57,28 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
   }
 }
 
-/** True when a regular file starts with the dsh-superagent marker in its first two lines; a symbolic link, directory, or other non-regular file never counts as written by dsh-superagent. */
-async function written(file: string): Promise<boolean> {
+/**
+ * True when a regular file starts with the dsh-superagent marker in its first two lines; a symbolic link, directory,
+ * or other non-regular file never counts as written by dsh-superagent. JavaScript module shims carry the same marker
+ * in a line comment.
+ */
+export async function writtenBySuperagent(file: string): Promise<boolean> {
   if (!(await lstat(file)).isFile()) return false
-  const head = (await readFile(file, 'utf8')).split('\n', 2)
-  return [MARKER, ...LEGACY_MARKERS].some(marker => head.includes(marker))
+  const head = (await readFile(file, 'utf8')).split('\n', 2).map(line => line.trimEnd())
+  return [MARKER, ...LEGACY_MARKERS].some(marker => head.includes(marker) || head.includes(`// ${marker}`))
 }
-async function own(file: string, text: string, mode = 0o644): Promise<void> {
+
+/**
+ * Atomically replaces a file that dsh-superagent wrote, or creates one that does not exist yet, refusing to
+ * overwrite a foreign file with the same path.
+ */
+export async function writeOwnedFile(file: string, text: string, fileMode = 0o644): Promise<void> {
   let foreign = false
-  try { foreign = !await written(file) } catch { /* The file does not exist yet. */ }
+  try { foreign = !await writtenBySuperagent(file) } catch { /* The file does not exist yet. */ }
   if (foreign) throw new SetupError('foreignFile', { file })
   const temporary = `${file}.${process.pid}.tmp`
-  await writeFile(temporary, text, { mode })
+  await writeFile(temporary, text, { mode: fileMode })
+  try { await chmod(temporary, fileMode) } catch { /* Best effort on filesystems without POSIX modes. */ }
   await rename(temporary, file)
 }
 
@@ -81,7 +91,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   const dir = workerBin(stateDir)
   await mkdir(dir, { recursive: true })
   const before = await readdir(dir)
-  for (const name of before) { const file = join(dir, name); if (!await written(file)) throw new SetupError('foreignFile', { file }) }
+  for (const name of before) { const file = join(dir, name); if (!await writtenBySuperagent(file)) throw new SetupError('foreignFile', { file }) }
   // Workers may be running concurrently: write each shim to a temp file and atomically rename it so no command ever resolves past the shim directory.
   const kept = new Set<string>()
   const shim = async (name: string, body: string): Promise<void> => {
@@ -103,7 +113,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
-  await own(workerGitConfig(stateDir), [
+  await writeOwnedFile(workerGitConfig(stateDir), [
     MARKER,
     // Make git refuse to commit without an explicit identity set by the worker instead of guessing from the operator's OS user.
     '[user]', '\tuseConfigOnly = true',
