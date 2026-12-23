@@ -65,7 +65,10 @@ export class HostRuntime extends Service implements SourceHost {
   private readonly projectFeishuBots = new Map<string, FeishuBot | undefined>()
   private readonly pendingSourceSaves = new Map<string, { bindings: EntryBindingInput[]; bot: FeishuBot | undefined }>()
   private readonly cellContexts = new Map<string, { cell: Runtime; kinds: Map<string, SourceContext> }>()
-  /** Project cells explicitly unloaded/hibernated; ingress recompute skips reloading them until an event wakes them. */
+  /**
+   * Project cells explicitly unloaded/hibernated. Feishu ingress keeps them unloaded until a routed event wakes them;
+   * pull-based GitHub ingress reloads a hibernated project whose GitHub Source is enabled so polling continues.
+   */
   private readonly hibernated = new Set<string>()
   private settingsSaveQueue: Promise<void> = Promise.resolve()
   private readonly disposeAgentCreated: () => void
@@ -1085,7 +1088,8 @@ export class HostRuntime extends Service implements SourceHost {
 
   /**
    * Lightweight ingress descriptors for active/paused projects: registry status, parsed stored Source configurations and
-   * resolved Feishu bot metadata, read without loading project cells. Hibernated cells stay unloaded until an event.
+   * resolved Feishu bot metadata, read without loading project cells. Feishu ingress keeps hibernated cells unloaded
+   * until a routed event; GitHub ingress reloads hibernated projects with an enabled GitHub Source to keep polling.
    */
   async ingressProjects(): Promise<SourceHostIngressProject[]> {
     if (!this.initialized) await this.ready

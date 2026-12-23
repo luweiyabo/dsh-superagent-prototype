@@ -350,6 +350,56 @@ describe('source bindings and routing on HostRuntime', () => {
     expect(host.host.cells.size).toBe(0)
   }, 15_000)
 
+  it('reloads a hibernated GitHub-enabled project during ingress recompute so pull polling continues', async () => {
+    let gh!: string
+    h = await startHostRuntime({ probe: setupProbe, seed: directory => {
+      gh = program(join(directory, 'gh-hibernate'), 'exit 0')
+    } })
+    const host = h
+    const a = host.registry.create({ name: 'GitHub Hibernated', rootPath: host.dir('github-hibernated'), repository: 'acme/one' })
+    const b = host.registry.create({ name: 'No Source Hibernated', rootPath: host.dir('no-source-hibernated') })
+    seedProjectSettings(host, a.id, settings => ({ ...settings, sources: { ...settings.sources, github: {
+      enabled: true, config: { cli: gh },
+    } } }))
+    // Pausing keeps polling active while preventing a candidate from holding active work during unload.
+    await host.host.projectAction(a.id, 'pause')
+    let issueNumber = 11
+    vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+      const path = args[1] ?? ''
+      if (path === 'user') return '{"login":"agent-bot","id":7}'
+      const match = /^repos\/([^/]+\/[^/]+)(?:\/(.*))?$/.exec(path)
+      if (!match) return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+      const repository = match[1]!, rest = (match[2] ?? '').split('?')[0]!
+      if (rest === 'notifications') {
+        return `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${JSON.stringify([{ id: `n-${issueNumber}`, updated_at: NOW, reason: 'mention',
+          repository: { full_name: repository }, subject: { url: `https://api.github.com/repos/${repository}/issues/${issueNumber}`, type: 'Issue', title: `Issue ${issueNumber}` } }])}`
+      }
+      if (/^issues\/\d+$/.test(rest)) return JSON.stringify(issue(Number(rest.split('/')[1]), repository))
+      return JSON.stringify(args.includes('--slurp') ? [[]] : [])
+    })
+    mountPlugin(applyGithub, host)
+    await vi.waitFor(() => expect(host.host.cell(a.id)?.store.triggers.get(triggerId(11))).toBeTruthy(), { timeout: 6000 })
+    expect(host.host.cell(b.id)).toBeUndefined()
+    const first = host.host.cell(a.id)!
+
+    await host.host.unloadCell(a.id)
+    expect(host.host.cell(a.id)).toBeUndefined()
+    issueNumber = 12
+
+    // A registry change triggers ingress recompute; the hibernated GitHub-enabled cell must reload and keep polling.
+    host.registry.create({ name: 'Trigger Recompute', rootPath: host.dir('trigger-recompute') })
+    await vi.waitFor(() => {
+      const current = host.host.cell(a.id)
+      expect(current).toBeDefined()
+      expect(current!.store.triggers.get(triggerId(12))).toBeTruthy()
+    }, { timeout: 8000 })
+    const reloaded = host.host.cell(a.id)!
+    expect(reloaded).not.toBe(first)
+    expect(reloaded.store.triggers.get(triggerId(11))).toBeTruthy()
+    expect(host.host.cell(b.id)).toBeUndefined()
+    expect(host.host.cell('trigger-recompute')).toBeUndefined()
+  }, 30_000)
+
   it('does not reload a hibernated project cell during ingress recompute and wakes it lazily on a routed Feishu event', async () => {
     let lark!: string
     let eventsFile!: string

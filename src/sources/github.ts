@@ -112,8 +112,10 @@ interface GithubProjectLoop { ctx: SourceContext; controller: AbortController; t
 /**
  * Host-wide GitHub ingress: runs one polling loop per non-archived project cell context through the host's
  * `projects`/`contextFor`/`onProjectsChanged` hooks, restarting a loop when its cell context changes and stopping
- * it when the project is archived, deleted or its GitHub Source disabled. Paused projects keep polling so the cell
- * pause gate records triggers without evaluating them.
+ * it when the project is archived, deleted or its GitHub Source disabled. Because GitHub ingress is pull-based,
+ * recompute reloads a hibernated project whose GitHub Source is enabled so polling continues; projects without a
+ * configured GitHub Source stay unloaded. Paused projects keep polling so the cell pause gate records triggers
+ * without evaluating them.
  */
 export class GithubIngress {
   private readonly loops = new Map<string, GithubProjectLoop>()
@@ -187,11 +189,6 @@ export class GithubIngress {
         if (!descriptor) continue
         const enabled = descriptor.configs[SOURCE] !== undefined
         if (!enabled) continue
-        if (descriptor.hibernated && !descriptor.loaded) {
-          const loop = this.loops.get(project.id)
-          if (loop) { loop.controller.abort(); this.loops.delete(project.id) }
-          continue
-        }
         let ctx: SourceContext
         try { ctx = await this.host.contextFor!(project.id, githubKind) } catch { continue }
         try { await ctx.ready } catch { continue }
