@@ -4,7 +4,9 @@
 >
 > We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
 
-dsh-superagent is a proactive coding agent for one GitHub repository, packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It listens to GitHub and, optionally, Feishu. When someone allowed asks the agent for work, it opens a work item, works on it in its own agent session and directory, and answers in the original conversation, for example with a pull request. A web panel shows what needs a person.
+dsh-superagent is a multi-project host for proactive coding agents, packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). One host process runs isolated project cells in parallel. Each project has its own folder, SQLite state, policy, prompts, worker environment, and optional GitHub repository or Feishu bot; requests can arrive from DSH project chat Sessions, GitHub, Feishu, or the manual/chat intake Sources and share that project's authoritative state. When someone allowed asks the agent for work, it opens a work item, works on it in its own agent session and directory, and answers in the original conversation, for example with a pull request. A web panel shows project health, the project switcher, and what needs a person.
+
+The host also provides shared operations: aggregated project health and metrics, host and per-project diagnostics, version 2 host backups (registry, host config, entry bindings, and every project database/state) and isolated restore, and project-scoped backups under each project's state directory. Secrets are redacted in aggregated output, and `env.json` is never exposed through management responses. See [docs/006-deployment.md](docs/006-deployment.md) for the operations API and backup scope.
 
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 
@@ -26,9 +28,9 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [003 Execution](docs/003-execution.md)
 - [004 Prompts](docs/004-prompts.md)
 - [005 Panel](docs/005-panel.md)
-- [006 Deployment](docs/006-deployment.md): manual setup, configuration, upgrades and troubleshooting
-- [007 Architecture](docs/007-architecture.md)
-- [008 Cookbook](docs/008-cookbook.md): adding a Source
+- [006 Deployment](docs/006-deployment.md): manual setup, projects, DSH entry, management API, host/project operations and backups, upgrades and troubleshooting
+- [007 Architecture](docs/007-architecture.md): host and project cell structure, health/metrics, bootstrap and backup internals
+- [008 Cookbook](docs/008-cookbook.md): adding a Source and project-scoped operations
 
 ## Development
 

@@ -17,6 +17,7 @@ import type { NotificationConfig, NotificationRecord, NotificationSummary } from
 import type { MetricsHealth, MetricSnapshotEntry, QuotaConfig, UsageSummary } from './metrics.ts'
 import type { ResolvedWatchdogConfig, WatchdogAction, WatchdogConfig, WatchdogFinding, WatchdogHealth } from './watchdog.ts'
 import type { BackupRecord, DiagnosticCheck, OpsDiagnostics, RestoreResult, UpgradeCheckResult } from './ops.ts'
+import type { Health } from '../sources/host.ts'
 import type { CleanupConfig, CleanupPlan, CleanupReport, ResolvedCleanupConfig } from './cleanup.ts'
 import type { OpenSessionResult, SessionSummary, TranscriptView } from './session-view.ts'
 import type { OutboundMessage, ReceiveResult } from '../core/index.ts'
@@ -118,9 +119,21 @@ export interface ProjectQuotaRequest {
   softLimit?: boolean
 }
 export type ProjectQuotaView = QuotaConfig & { maxWorkers?: number; weight?: number }
-/** Host-level route map: project registry CRUD, lifecycle actions, host quota, host ops, and project state/quota helpers. */
+/** Host diagnostics extend the operations diagnostics shape with per-project isolated results. */
+export interface HostOpsDiagnostics extends OpsDiagnostics {
+  projects: Record<string, unknown>
+}
+/** Aggregated host metrics with per-project snapshots and a global summary. */
+export interface HostMetrics {
+  projects: Record<string, unknown>
+  global: unknown
+}
+/** Aggregated host health entries (`runtime` plus `projects.<id>.<entry>` and unloaded project summaries). */
+export type HostHealth = Record<string, Health>
+/** Host-level route map: project registry CRUD, lifecycle actions, host quota, host health/ops/metrics, and project state/quota helpers. */
 export interface HostApi {
   'GET state': { response: HostStateView }
+  'GET health': { response: HostHealth }
   'GET projects': { response: { items: ProjectRecord[] } }
   'POST projects': { body: ProjectCreateInput; response: ProjectRecord }
   'GET projects/:id': { response: ProjectRecord }
@@ -130,7 +143,12 @@ export interface HostApi {
     response: { project: ProjectRecord; sessionId?: string; created?: boolean } }
   'GET metrics/quota': { response: HostConfig }
   'PUT metrics/quota': { body: HostQuotaPatch; response: HostConfig }
-  'GET ops': { response: OpsDiagnostics }
+  'GET metrics/aggregate': { response: HostMetrics }
+  'GET ops': { response: HostOpsDiagnostics }
+  'GET ops/diagnostics': { response: { checks: DiagnosticCheck[]; projects: Record<string, unknown> } }
+  'POST ops/backup': { body: { label?: string }; response: BackupRecord }
+  'POST ops/backups/:id/verify': { response: { ok: boolean; checks: DiagnosticCheck[] } }
+  'POST ops/backups/:id/restore': { body: { dryRun?: boolean }; response: RestoreResult }
   'GET projects/:id/state': { response: StateView }
   'PUT projects/:id/metrics/quota': { body: ProjectQuotaRequest; response: ProjectQuotaView }
 }

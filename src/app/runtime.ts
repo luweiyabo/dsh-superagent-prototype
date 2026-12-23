@@ -42,14 +42,14 @@ import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { BindingConflictError } from './entry-bindings.ts'
-import { ProjectSetup, type ProjectSetupResult } from './project-setup.ts'
+import { ProjectSetup, type ProjectCapabilities, type ProjectSetupResult } from './project-setup.ts'
 import { isValidProjectId, type ProjectRecord } from './projects.ts'
 import type { WorkerScheduler } from './worker-scheduler.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { Settings } from './settings.ts'
-import { projectOperatorId, withDshOperator } from './operator.ts'
+import { projectOperatorId } from './operator.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, entryTools, type MainToolsHost } from './tools/main.ts'
@@ -85,7 +85,9 @@ export interface ProjectCellOptions {
     hostStateDir: string
     scheduler: WorkerScheduler
     setup: { probe: Probe; install?: () => Promise<void> }
-    ensureProjectEnvironment: (project: ProjectRecord) => Promise<void>
+    ensureProjectEnvironment: (project: ProjectRecord, options?: { settings?: PolicySettings; capabilities?: ProjectCapabilities }) => Promise<void>
+    /** Aligns repository and Feishu entry bindings with persisted settings and the resolved bot at cell startup. */
+    syncProjectBindings?: (projectId: string, settings: PolicySettings, feishuBot: FeishuBot | undefined) => void | Promise<void>
     /** Current registry status of the project; omitted by direct callers, which fall back to `project.status`. */
     projectStatus?: () => ProjectRecord['status']
     /** Current authoritative repository from the host registry. */
@@ -95,8 +97,8 @@ export interface ProjectCellOptions {
       feishuBot: FeishuBot | undefined) => void | Promise<void>
     /** Clears a pending source-save reservation when validation, an account check, staleness or a no-op rejects the save. */
     settingsNotSaved?: (projectId: string, block: SettingsBlock) => void
-    /** Commits reserved bindings and refreshes ingress after a project settings block was persisted. */
-    projectSettingsChanged?: (projectId: string, block: SettingsBlock, before: PolicySettings, after: PolicySettings) => void
+    /** Commits reserved bindings and refreshes ingress/environment after a project settings block was persisted. */
+    projectSettingsChanged?: (projectId: string, block: SettingsBlock, before: PolicySettings, after: PolicySettings) => void | Promise<void>
     /** Serializes host-level settings saves from validation through binding commit. */
     serializeSettingsSave?: <T>(work: () => Promise<T>) => Promise<T>
     /** Host-owned DSH project chat Session manager hooks (absent on legacy Runtime fixtures). */
@@ -115,6 +117,8 @@ interface RuntimeSetup {
   readonly feishuProblem?: SetupProblem
   readonly deployment: Deployment
   readonly commandEnvironment: Record<string, string | undefined>
+  /** Resolved per-project CLI and bot capabilities after setup ran, when in project-cell mode. */
+  readonly capabilities?: ProjectCapabilities
   configured(): boolean
   run(settings: PolicySettings): Promise<boolean>
   check(): void
@@ -151,6 +155,7 @@ class ProjectCellSetup implements RuntimeSetup {
       ...(options.repository !== undefined ? { repository: options.repository } : {}) })
   }
   configured(): boolean { return this.result?.configured === true }
+  get capabilities(): ProjectCapabilities | undefined { return this.result?.capabilities }
   get deployment(): Deployment {
     if (!this.result) throw new Error('dsh-superagent is waiting for setup: setup has not run')
     const { github, feishu } = this.result.capabilities
@@ -414,7 +419,7 @@ export class Runtime implements SourceHost {
             }
           },
           settingsNotSaved: block => { cellOptions.host.settingsNotSaved?.(this.project.id, block) },
-          settingsSaved: (block, before, after) => { cellOptions.host.projectSettingsChanged?.(this.project.id, block, before, after) },
+          settingsSaved: (block, before, after) => cellOptions.host.projectSettingsChanged?.(this.project.id, block, before, after),
           ...(cellOptions.host.serializeSettingsSave ? { serializeSettingsSave: cellOptions.host.serializeSettingsSave } : {}),
         } : {}) })
       // In cell mode the shared host scheduler enforces the registry project and host global limits; legacy mode retains local limits.
@@ -671,27 +676,6 @@ export class Runtime implements SourceHost {
     try { this.security.audit({ action: 'intake.configure', subject: operatorId, outcome: 'ok', detail: { allowed } }) } catch { /* best effort */ }
     return { operatorId, allowed }
   }
-  /**
-   * Minimal project DSH access bootstrap: ensures the `dsh` Source exists and the project operator is in its
-   * Policy allowlist so direct project chat requests are admitted without waiting for a panel save.
-   */
-  private bootstrapDshAccess(): void {
-    try {
-      const settings = this.store.settings()
-      const operatorId = projectOperatorId(settings)
-      const allowed = settings.policy.sources.dsh?.allowed.some(entry => entry.id.toLowerCase() === operatorId.toLowerCase()) === true
-      if (allowed && settings.sources.dsh !== undefined) return
-      const sources = settings.sources.dsh === undefined
-        ? { ...settings.sources, dsh: { enabled: true, config: {} } } : settings.sources
-      const next = withDshOperator({ ...settings, sources }, operatorId)
-      this.store.atomic(() => {
-        this.store.saveSettings(next, { source: 'internal', policyVersion: '', policyChanged: false, notified: [] })
-        this.security.audit({ action: 'dsh.bootstrap', subject: this.project.id, outcome: 'ok', detail: { operatorId } })
-      })
-    } catch (error) {
-      this.ctx.logger.warn('dsh-superagent could not bootstrap dsh Source access for project %s: %s', this.project.id, String(error))
-    }
-  }
   private ensureManualRegistered(): void {
     if (this.sources.kind(MANUAL_SOURCE)) return
     this.sources.register(createManualKind({ kv: this.store }))
@@ -826,9 +810,15 @@ export class Runtime implements SourceHost {
     const cellOptions = this.options
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI; cells opt in explicitly.
     if (!cellOptions || cellOptions.registerHttp === true) this.disposers.push(registerHttp(this.ctx, this.httpHost()))
-    if (cellOptions) await cellOptions.host.ensureProjectEnvironment(this.project)
-    if (cellOptions) this.bootstrapDshAccess()
     const configured = await this.setup.run(this.store.settings())
+    if (cellOptions) {
+      const settings = this.store.settings()
+      await cellOptions.host.ensureProjectEnvironment(this.project, {
+        settings,
+        ...(this.setup.capabilities ? { capabilities: this.setup.capabilities } : {}),
+      })
+      await cellOptions.host.syncProjectBindings?.(this.project.id, settings, this.setup.capabilities?.feishu)
+    }
     if (!configured && !cellOptions) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return

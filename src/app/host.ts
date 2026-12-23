@@ -3,36 +3,44 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { existsSync, realpathSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, statSync, statfsSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { HealthBoard } from '../infra/health.ts'
 import { withoutDirectory, workerBin } from '../infra/environment.ts'
-import { SettingsSchema, type Settings } from '../policy.ts'
+import { OperatorIdSchema, SettingsSchema, type Settings } from '../policy.ts'
 import type { SetupProblem } from '../setup.ts'
 import { resolveFeishuCapability, workerProbe, type FeishuBot, type Machine, type Probe } from '../deployment.ts'
+import { KV } from '../kv.ts'
 import { EntryBindingStore, type EntryBindingInput } from './entry-bindings.ts'
 import { HostConfigStore } from './host-config.ts'
+import { DEFAULT_OPERATOR_ID, projectOperatorId, withDshOperator } from './operator.ts'
+import { OpsService, type BackupRecord, type DiagnosticCheck, type DiskStatus, type RestoreResult } from './ops.ts'
 import { migrateLegacyProjects } from './project-migration.ts'
 import { ProjectEnvironmentStore } from './project-env.ts'
 import { ProjectRegistry, type ProjectRecord } from './projects.ts'
-import { installHostEnvironment } from './project-setup.ts'
+import { installHostEnvironment, type ProjectCapabilities } from './project-setup.ts'
 import { ProjectSessionManager } from './dsh-sessions.ts'
 import { Runtime, type ProjectCellOptions } from './runtime.ts'
+import { redactSecrets, redactValue, SecurityService } from './security.ts'
 import { Store } from './store.ts'
 import { WorkerScheduler } from './worker-scheduler.ts'
-import type { SourceHost, SourceContext } from '../sources/host.ts'
+import type { Health, SourceHost, SourceContext } from '../sources/host.ts'
 import type { SourceKind } from '../sources/kind.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { createDshKind } from '../sources/dsh.ts'
 import { feishuKind } from '../sources/feishu.ts'
 import { feishuBotKey } from '../sources/feishu-router.ts'
 
+const HOST_STATE_FILES = ['projects.json', 'host-config.json', 'entry-bindings.json']
+
 /**
  * Host-level composition root shared by every project. Its `ready` promise migrates legacy state before constructing the
- * project registry and host configuration, installs the shared worker dispatcher and process environment once, and loads
- * the legacy/default project when present. It lazily creates one isolated `Runtime` cell per project, keeps cells error-
- * isolated on load/unload, gates paused projects, delegates project lifecycle actions to the registry, and exposes a
- * temporary host-level `SourceHost` facade until shared source ingress owns routing.
+ * project registry and host configuration, installs the shared worker dispatcher and process environment once, bootstraps
+ * project operator/environment wiring, and loads the legacy/default project when present. It lazily creates one isolated
+ * `Runtime` cell per project, keeps cells error-isolated on load/unload, gates paused projects, delegates project
+ * lifecycle actions to the registry, provides redacted aggregated health/metrics/diagnostics and version 2 host
+ * backup/verification/isolated restore, and exposes a temporary host-level `SourceHost` facade until shared source ingress
+ * owns routing.
  */
 export class HostRuntime extends Service implements SourceHost {
   readonly ready: Promise<void>
@@ -64,9 +72,13 @@ export class HostRuntime extends Service implements SourceHost {
   private hostConfigStore?: HostConfigStore
   private bindingsStore?: EntryBindingStore
   private environments?: ProjectEnvironmentStore
+  private hostOps?: OpsService
   private probe?: Probe
   private restoreEnvironment?: () => void
   private installPromise?: Promise<void>
+  private readonly bootstrapPromises = new Map<string, Promise<void>>()
+  private readonly bootstrapCompleted = new Set<string>()
+  private readonly projectCapabilities = new Map<string, ProjectCapabilities | undefined>()
   private initialized = false
   private closing = false
   private stopping?: Promise<void>
@@ -132,8 +144,16 @@ export class HostRuntime extends Service implements SourceHost {
     this.hostConfigStore = new HostConfigStore({ stateDir, onChange: () => { this.scheduler.refresh() } })
     this.environments = new ProjectEnvironmentStore({ hostStateDir: stateDir })
     this.bindingsStore = new EntryBindingStore({ stateDir, onChange: () => { this.notifyProjectsChanged() } })
+    this.hostOps = new OpsService({ stateDir, stateFiles: HOST_STATE_FILES })
     this.reconcileRegistryBindings()
     await this.ensureHostEnvironment()
+    const registered = this.registryStore.list()
+    const ids = new Set(registered.map(project => project.id))
+    for (const id of [...this.bootstrapCompleted]) if (!ids.has(id)) this.bootstrapCompleted.delete(id)
+    await Promise.allSettled(registered.filter(project => project.status !== 'archived').map(project =>
+      this.ensureProjectBootstrap(project).catch(error => {
+        this.ctx.logger.warn('dsh-superagent could not bootstrap project %s: %s', project.id, String(error))
+      })))
     this.initialized = true
     const legacy = this.registryStore.get('default')
     if (legacy && legacy.status !== 'archived') {
@@ -154,11 +174,28 @@ export class HostRuntime extends Service implements SourceHost {
       if (status === 'active') cell.executor.resumeWaiters()
       else cell.executor.cancelWaiters()
     }
+    const registry = this.registryStore
     try { this.reconcileRegistryBindings() } catch (error) {
       this.ctx.logger.warn('dsh-superagent could not reconcile entry bindings: %s', String(error))
     }
-    const registry = this.registryStore
     if (registry) {
+      const ids = new Set(registry.list().map(project => project.id))
+      for (const id of [...this.bootstrapCompleted]) if (!ids.has(id)) this.bootstrapCompleted.delete(id)
+      for (const project of registry.list()) {
+        if (project.status === 'archived') continue
+        if (this.bootstrapCompleted.has(project.id) || this.bootstrapPromises.has(project.id)) {
+          const environment = this.environments?.list().find(item => item.projectId === project.id)
+          if (environment && environment.rootPath !== project.rootPath) {
+            void this.syncProjectEnvironment(project.id).catch(error => {
+              this.ctx.logger.warn('dsh-superagent could not refresh the environment for project %s: %s', project.id, String(error))
+            })
+          }
+          continue
+        }
+        void this.ensureProjectBootstrap(project).catch(error => {
+          this.ctx.logger.warn('dsh-superagent could not bootstrap project %s: %s', project.id, String(error))
+        })
+      }
       for (const cell of [...this.cells.values()]) {
         const record = registry.get(cell.project.id)
         if (record && record.status !== 'archived' && record.repository !== cell.project.repository) {
@@ -169,6 +206,87 @@ export class HostRuntime extends Service implements SourceHost {
       }
     }
     this.notifyProjectsChanged()
+  }
+
+  /** Ensures the project database exists and has explicit operator identity, DSH allowlist, and environment wiring; coalesces concurrent runs. */
+  private ensureProjectBootstrap(project: ProjectRecord, options: { ignoreCell?: boolean } = {}): Promise<void> {
+    const existing = this.bootstrapPromises.get(project.id)
+    if (existing) return existing
+    const run = this.performProjectBootstrap(project, options.ignoreCell === true)
+    this.bootstrapPromises.set(project.id, run)
+    const cleanup = (): void => { if (this.bootstrapPromises.get(project.id) === run) this.bootstrapPromises.delete(project.id) }
+    run.then(() => {
+      this.bootstrapCompleted.add(project.id)
+      cleanup()
+    }, cleanup)
+    return run
+  }
+
+  private async performProjectBootstrap(project: ProjectRecord, ignoreCell: boolean = false): Promise<void> {
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    const current = registry.get(project.id)
+    if (!current) return
+    const stateDir = registry.stateDirOf(project.id)
+    const cell = ignoreCell ? undefined : this.cells.get(project.id)
+    let settings: Settings
+    let changed = false
+    if (cell) {
+      const result = this.bootstrapOperatorSettings(cell.store, current.id)
+      settings = result.settings
+      changed = result.changed
+    } else {
+      const store = new Store(join(stateDir, 'orchestrator.sqlite'))
+      try {
+        const result = this.bootstrapOperatorSettings(store, current.id)
+        settings = result.settings
+        changed = result.changed
+      } finally {
+        store.close()
+      }
+    }
+    try { this.reconcileRegistryBindings() } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not reconcile entry bindings for project %s: %s', current.id, String(error))
+    }
+    if (changed || !existsSync(join(stateDir, 'env.json'))) {
+      await this.ensureProjectEnvironment(current, { settings })
+    }
+  }
+
+  /** Writes an explicit operatorId and DSH allowlist entry in one transaction with an audit event when missing; repeated runs are no-ops. */
+  private bootstrapOperatorSettings(store: Store, projectId: string): { settings: Settings; changed: boolean } {
+    const settings = store.settings()
+    const revision = store.get(KV.settings.revision)
+    const raw = revision === undefined ? undefined : store.get(KV.settings.version(revision))?.settings as unknown as Record<string, unknown> | undefined
+    const explicit = !!raw && typeof raw.operatorId === 'string' && raw.operatorId.trim().length > 0
+    let operatorId: string
+    if (explicit) {
+      operatorId = String(raw!.operatorId).trim()
+    } else {
+      const rawSources = raw?.sources
+      const chatIntake = rawSources && typeof rawSources === 'object' && !Array.isArray(rawSources)
+        ? (rawSources as Record<string, unknown>)['chat-intake'] : undefined
+      const rawConfig = chatIntake && typeof chatIntake === 'object' && !Array.isArray(chatIntake)
+        ? (chatIntake as Record<string, unknown>).config : undefined
+      const candidate = rawConfig && typeof rawConfig === 'object' && !Array.isArray(rawConfig)
+        ? (rawConfig as Record<string, unknown>).operatorId : undefined
+      const parsed = OperatorIdSchema.safeParse(candidate)
+      operatorId = parsed.success ? parsed.data : (projectOperatorId(settings) || DEFAULT_OPERATOR_ID)
+    }
+    const allowed = settings.policy.sources.dsh?.allowed.some(entry => entry.id.toLowerCase() === operatorId.toLowerCase()) === true
+    const sourceMissing = settings.sources.dsh === undefined
+    if (explicit && allowed && !sourceMissing) return { settings, changed: false }
+    const sources = sourceMissing ? { ...settings.sources, dsh: { enabled: true, config: {} } } : settings.sources
+    const next = withDshOperator(SettingsSchema.parse({ ...settings, operatorId, sources }), operatorId)
+    const shouldAudit = !explicit || !allowed
+    const security = new SecurityService({ kv: store })
+    store.atomic(() => {
+      store.saveSettings(next, { source: 'internal', policyVersion: '', policyChanged: false, notified: [] })
+      if (shouldAudit) {
+        security.audit({ action: 'dsh.bootstrap', subject: projectId, outcome: 'ok', detail: { projectId, operatorId } })
+      }
+    })
+    return { settings: store.settings(), changed: true }
   }
 
   /** Keeps repository bindings in sync with the authoritative registry and releases archived/missing projects. */
@@ -321,6 +439,12 @@ export class HostRuntime extends Service implements SourceHost {
     if (!this.initialized) await this.ready
     const registry = this.registryStore
     if (!registry) throw new Error('HostRuntime is not ready')
+    const pendingReload = this.reloading.get(projectId)
+    if (pendingReload) {
+      await pendingReload.catch(() => undefined)
+      const replaced = this.cells.get(projectId)
+      if (replaced) return replaced
+    }
     const existing = this.cells.get(projectId)
     if (existing) return existing
     const project = registry.get(projectId)
@@ -343,7 +467,7 @@ export class HostRuntime extends Service implements SourceHost {
     }
   }
 
-  private async loadCell(project: ProjectRecord): Promise<Runtime> {
+  private async loadCell(project: ProjectRecord, replacing?: Runtime): Promise<Runtime> {
     const registry = this.registryStore
     if (!registry) throw new Error('HostRuntime is not ready')
     if (this.closing) throw new Error('HostRuntime is stopping')
@@ -352,6 +476,12 @@ export class HostRuntime extends Service implements SourceHost {
     if (this.closing) throw new Error('HostRuntime is stopping')
     const probe = this.probe
     if (!probe) throw new Error('Host environment is not installed')
+    const pendingBootstrap = this.bootstrapPromises.get(project.id)
+    if (pendingBootstrap) await pendingBootstrap
+    // A bootstrap scheduled at creation may have finished before the cell starts; re-check persisted settings now.
+    const refreshed = registry.get(project.id)
+    if (refreshed && refreshed.status !== 'archived') await this.ensureProjectBootstrap(refreshed, { ignoreCell: replacing !== undefined })
+    project = refreshed ?? project
     const hostStateDir = registry.stateDir
     const cellOptions: ProjectCellOptions = {
       project,
@@ -361,7 +491,8 @@ export class HostRuntime extends Service implements SourceHost {
         hostStateDir,
         scheduler: this.scheduler,
         setup: { probe, install: () => this.ensureHostEnvironment() },
-        ensureProjectEnvironment: target => this.ensureProjectEnvironment(target),
+        ensureProjectEnvironment: (target, options) => this.ensureProjectEnvironment(target, options),
+        syncProjectBindings: (projectId, settings, bot) => { this.syncProjectBindings(projectId, settings, bot) },
         projectStatus: () => this.registryStore?.get(project.id)?.status ?? 'archived',
         repository: () => this.registryStore?.get(project.id)?.repository ?? project.repository,
         validateSourceSave: async (projectId, block, current, candidate, bot) => {
@@ -370,9 +501,8 @@ export class HostRuntime extends Service implements SourceHost {
         settingsNotSaved: (projectId, block) => {
           this.pendingSourceSaves.delete(this.pendingSourceKey(projectId, block))
         },
-        projectSettingsChanged: (projectId, block, before, after) => {
-          this.projectSettingsChanged(projectId, block, before, after)
-        },
+        projectSettingsChanged: (projectId, block, before, after) =>
+          this.projectSettingsChanged(projectId, block, before, after),
         serializeSettingsSave: work => this.withSettingsSaveLock(work),
         dshSessions: {
           claimRequest: sessionId => this.projectSessions.claimRequest(sessionId),
@@ -406,19 +536,81 @@ export class HostRuntime extends Service implements SourceHost {
         await cell.stop().catch(() => { /* Best effort cleanup of a partial cell. */ })
         this.disposeCellKinds(project.id)
       }
+      if (replacing && this.cells.get(project.id) === replacing) this.cells.delete(project.id)
       throw error
     }
   }
 
-  private async ensureProjectEnvironment(project: ProjectRecord): Promise<void> {
+  private readProjectSettings(projectId: string): Settings {
+    const cell = this.cells.get(projectId)
+    if (cell) return cell.store.settings()
+    const registry = this.registryStore
+    if (!registry) return SettingsSchema.parse({})
+    const database = join(registry.stateDirOf(projectId), 'orchestrator.sqlite')
+    if (!existsSync(database)) return SettingsSchema.parse({})
+    let store: Store | undefined
+    try {
+      store = new Store(database)
+      return store.settings()
+    } catch {
+      return SettingsSchema.parse({})
+    } finally {
+      try { store?.close() } catch { /* ignore */ }
+    }
+  }
+
+  private async ensureProjectEnvironment(project: ProjectRecord,
+    options: { settings?: Settings; capabilities?: ProjectCapabilities } = {}): Promise<void> {
     const environments = this.environments
     if (!environments) throw new Error('HostRuntime is not ready')
-    if (environments.list().some(item => item.projectId === project.id)) return
+    const registry = this.registryStore
+    if (!registry) throw new Error('HostRuntime is not ready')
+    const settings = options.settings ?? this.cells.get(project.id)?.store.settings() ?? this.readProjectSettings(project.id)
+    if (options.capabilities !== undefined) this.projectCapabilities.set(project.id, options.capabilities)
+    const capabilities = options.capabilities ?? this.projectCapabilities.get(project.id)
+    const projectStateDir = registry.stateDirOf(project.id)
+    const feishuEntry = settings.sources.feishu
+    const configuredFeishuCli = feishuEntry && feishuEntry.enabled !== false && typeof feishuEntry.config.cli === 'string'
+      ? feishuEntry.config.cli.trim() : ''
+    const feishuCli = capabilities?.feishu?.cli ?? (configuredFeishuCli || undefined)
     await environments.write({
       projectId: project.id,
       ...(project.rootPath !== undefined ? { rootPath: project.rootPath } : {}),
-      executionRoot: join(environments.hostStateDir, 'projects', project.id, 'work'),
+      executionRoot: settings.executor.directory || join(projectStateDir, 'work'),
+      ...(capabilities?.github?.cli ? { githubCli: capabilities.github.cli } : {}),
+      ...(capabilities?.github?.login ? { githubLogin: capabilities.github.login } : {}),
+      ...(feishuCli ? { feishuCli } : {}),
+      blockedCommands: settings.executor.blockedCommands,
+      gitConfigPath: join(environments.hostStateDir, 'projects', project.id, 'gitconfig'),
+      workerBinDir: join(environments.hostStateDir, 'worker-bin'),
+      managedCheckout: join(environments.hostStateDir, 'projects', project.id, 'repo'),
     })
+  }
+
+  /** Keeps repository and Feishu entry bindings aligned with a project's persisted settings and resolved bot. */
+  private syncProjectBindings(projectId: string, settings: Settings, bot: FeishuBot | undefined): void {
+    const record = this.registryStore?.get(projectId)
+    if (!record || record.status === 'archived') return
+    const existing = this.entryBindings.list().filter(binding => binding.projectId === projectId)
+    if (!bot) {
+      const desired = record.repository?.trim().toLowerCase()
+      const preserved = existing.filter(binding => binding.kind !== 'github-repo')
+        .map(binding => ({ kind: binding.kind, key: binding.key }))
+      const next: EntryBindingInput[] = desired ? [...preserved, { kind: 'github-repo', key: desired }] : preserved
+      const keyOf = (binding: EntryBindingInput): string => `${binding.kind}\0${binding.key}`
+      const currentKeys = existing.map(keyOf).sort()
+      const nextKeys = next.map(keyOf).sort()
+      const same = currentKeys.length === nextKeys.length && currentKeys.every((key, index) => key === nextKeys[index])
+      if (!same) this.entryBindings.claim(projectId, next)
+      return
+    }
+    const bindings = this.bindingsForSourceState(projectId, settings, bot)
+    this.entryBindings.validate(projectId, bindings)
+    const keyOf = (binding: EntryBindingInput): string => `${binding.kind}\0${binding.key}`
+    const currentKeys = existing.map(keyOf).sort()
+    const nextKeys = bindings.map(keyOf).sort()
+    if (currentKeys.length === nextKeys.length && currentKeys.every((key, index) => key === nextKeys[index])) return
+    this.entryBindings.claim(projectId, bindings)
   }
 
   /**
@@ -426,8 +618,8 @@ export class HostRuntime extends Service implements SourceHost {
    * Refuses while the cell has active turns, pending effects, active tickets or scheduler leases; internal forced
    * teardown (archive and host stop) uses `forceUnloadCell`.
    */
-  async unloadCell(projectId: string): Promise<void> {
-    await this.unloadCellInternal(projectId, false)
+  async unloadCell(projectId: string, options: { keepCell?: boolean } = {}): Promise<void> {
+    await this.unloadCellInternal(projectId, false, options.keepCell === true)
   }
 
   /** Stops and removes a project's cell regardless of active work, for reload, archive and host shutdown. */
@@ -440,7 +632,7 @@ export class HostRuntime extends Service implements SourceHost {
     await this.unloadCellInternal(projectId, true)
   }
 
-  private async unloadCellInternal(projectId: string, force: boolean): Promise<void> {
+  private async unloadCellInternal(projectId: string, force: boolean, keepCell: boolean = false): Promise<void> {
     for (;;) {
       const inFlight = this.loading.get(projectId)
       if (inFlight) { await inFlight.catch(() => { /* A concurrent load may fail while unloading. */ }); continue }
@@ -449,7 +641,7 @@ export class HostRuntime extends Service implements SourceHost {
       const cell = this.cells.get(projectId)
       if (!cell) return
       if (!force && cell.hasActiveWork()) throw new Error(`Cannot unload project ${projectId}: active work remains`)
-      this.cells.delete(projectId)
+      if (!keepCell) this.cells.delete(projectId)
       this.cellContexts.delete(projectId)
       cell.executor.cancelWaiters()
       const unload = (async () => {
@@ -485,9 +677,21 @@ export class HostRuntime extends Service implements SourceHost {
       await this.forceUnloadCell(projectId)
       return undefined
     }
-    await this.forceUnloadCell(projectId)
+    const existing = this.cells.get(projectId)
+    if (existing) {
+      // Keep the old cell addressable while stopping and building its replacement so callers never observe an empty gap.
+      if (existing.hasActiveWork()) await this.unloadCellInternal(projectId, true, true)
+      else await this.unloadCell(projectId, { keepCell: true })
+    } else {
+      await this.forceUnloadCell(projectId)
+    }
     if (this.closing) return undefined
-    return this.ensureCell(projectId)
+    const current = this.registryStore?.get(projectId)
+    if (!current || current.status === 'archived') {
+      await this.forceUnloadCell(projectId)
+      return undefined
+    }
+    return this.loadCell(current, existing)
   }
 
   /** Applies a project lifecycle action; pause keeps the cell loaded under its pause gate, archive unloads and drops its env entry. */
@@ -521,12 +725,18 @@ export class HostRuntime extends Service implements SourceHost {
           return restored
         })
         this.projectFeishuBots.set(projectId, bot)
+        this.bootstrapCompleted.delete(projectId)
+        try { await this.ensureProjectBootstrap(record) } catch (error) {
+          this.ctx.logger.warn('dsh-superagent could not bootstrap restored project %s: %s', projectId, String(error))
+        }
         this.notifyProjectsChanged()
         return record
       }
     }
     const record = registry.action(projectId, action)
     if (action === 'archive') {
+      this.bootstrapCompleted.delete(projectId)
+      this.projectCapabilities.delete(projectId)
       try { this.entryBindings.releaseProject(projectId); this.projectFeishuBots.delete(projectId) } catch (error) {
         this.ctx.logger.warn('dsh-superagent could not release entry bindings for project %s: %s', projectId, String(error))
       }
@@ -550,17 +760,6 @@ export class HostRuntime extends Service implements SourceHost {
     }
     this.scheduler.refresh()
     return record
-  }
-
-  private readProjectSettings(projectId: string): Settings {
-    const cell = this.cells.get(projectId)
-    if (cell) return cell.store.settings()
-    const registry = this.registryStore
-    if (!registry) throw new Error('HostRuntime is not ready')
-    const database = join(registry.stateDirOf(projectId), 'orchestrator.sqlite')
-    if (!existsSync(database)) return SettingsSchema.parse({})
-    const store = new Store(database)
-    try { return store.settings() } finally { store.close() }
   }
 
   private async resolveFeishuForSettings(settings: Settings): Promise<FeishuBot | undefined> {
@@ -620,7 +819,7 @@ export class HostRuntime extends Service implements SourceHost {
     }
   }
 
-  private projectSettingsChanged(projectId: string, block: string, _before: Settings, after: Settings): void {
+  private async projectSettingsChanged(projectId: string, block: string, _before: Settings, after: Settings): Promise<void> {
     const record = this.registryStore?.get(projectId)
     if (block === 'source:feishu') {
       const key = this.pendingSourceKey(projectId, block)
@@ -635,6 +834,13 @@ export class HostRuntime extends Service implements SourceHost {
       return
     }
     if (block === 'source:feishu' || block === 'source:github') this.notifyProjectsChanged()
+    if (record) {
+      try {
+        await this.ensureProjectEnvironment(record, { settings: after })
+      } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not refresh the environment for project %s: %s', projectId, String(error))
+      }
+    }
   }
 
   /** Temporary legacy SourceHost facade: delegates to the loaded default/legacy cell or fails clearly. */
@@ -687,6 +893,262 @@ export class HostRuntime extends Service implements SourceHost {
   /** Stored default direct-message project for a resolved Feishu bot key, when configured. */
   feishuDefault(botKey: string): string | undefined {
     return this.bindingsStore?.feishuDefault(botKey)
+  }
+
+  /** Host-level and per-project diagnostics with isolated project checks and redacted paths/details. */
+  async diagnostics(): Promise<{ checks: DiagnosticCheck[]; projects: Record<string, unknown> }> {
+    if (!this.initialized) await this.ready.catch(() => undefined)
+    const registry = this.registryStore
+    const stateDir = registry?.stateDir ?? resolve(this.machine.stateDir)
+    const checks: DiagnosticCheck[] = []
+    const projects: Record<string, unknown> = {}
+    try {
+      const stats = statSync(stateDir)
+      if (!stats.isDirectory()) checks.push({ id: 'stateDir', state: 'error', detail: `State path is not a directory: ${stateDir}` })
+      else {
+        accessSync(stateDir, constants.W_OK)
+        checks.push({ id: 'stateDir', state: 'ok', detail: `Host state directory is writable: ${stateDir}` })
+      }
+    } catch (error) {
+      checks.push({ id: 'stateDir', state: 'error', detail: `Host state directory is not writable: ${error instanceof Error ? error.message : String(error)}` })
+    }
+    if (!registry) {
+      checks.push({ id: 'registry', state: 'error', detail: 'Host project registry is unavailable' })
+      checks.push({ id: 'projects', state: 'error', detail: 'Project diagnostics are unavailable' })
+      return redactValue({ checks, projects })
+    }
+    const records = registry.list()
+    try {
+      checks.push({ id: 'registry', state: 'ok', detail: `Project registry readable (${records.length} projects)` })
+      const hostConfigFile = join(stateDir, 'host-config.json')
+      if (existsSync(hostConfigFile)) {
+        const stats = lstatSync(hostConfigFile)
+        if (stats.isSymbolicLink() || !stats.isFile()) checks.push({ id: 'hostConfig', state: 'error', detail: 'Host configuration is not a regular file' })
+        else {
+          JSON.parse(readFileSync(hostConfigFile, 'utf8'))
+          checks.push({ id: 'hostConfig', state: 'ok', detail: 'Host configuration readable' })
+        }
+      } else checks.push({ id: 'hostConfig', state: 'ok', detail: 'Host configuration uses defaults' })
+      const bindingsFile = join(stateDir, 'entry-bindings.json')
+      if (existsSync(bindingsFile)) {
+        const stats = lstatSync(bindingsFile)
+        if (stats.isSymbolicLink() || !stats.isFile()) checks.push({ id: 'entryBindings', state: 'error', detail: 'Entry bindings are not a regular file' })
+        else {
+          JSON.parse(readFileSync(bindingsFile, 'utf8'))
+          checks.push({ id: 'entryBindings', state: 'ok', detail: 'Host entry bindings readable' })
+        }
+      } else checks.push({ id: 'entryBindings', state: 'ok', detail: 'No host entry bindings stored yet' })
+      let errors = 0
+      for (const project of records) {
+        try {
+          const cell = this.cells.get(project.id)
+          const projectStateDir = registry.stateDirOf(project.id)
+          const projectChecks = cell
+            ? cell.ops.diagnostics().checks
+            : new OpsService({ stateDir: projectStateDir, databasePath: join(projectStateDir, 'orchestrator.sqlite') }).diagnostics().checks
+          if (projectChecks.some(check => check.state === 'error')) errors++
+          projects[project.id] = {
+            id: project.id, status: project.status, loaded: cell !== undefined, stateDir: projectStateDir,
+            ...(project.rootPath !== undefined ? { rootPath: project.rootPath } : {}), checks: projectChecks,
+          }
+        } catch (error) {
+          errors++
+          projects[project.id] = {
+            id: project.id, status: project.status, loaded: this.cells.has(project.id),
+            checks: [{ id: 'project', state: 'error', detail: error instanceof Error ? error.message : String(error) }],
+          }
+        }
+      }
+      checks.push({
+        id: 'projects',
+        state: errors > 0 ? 'error' : 'ok',
+        detail: errors > 0 ? `${errors} of ${records.length} projects report errors` : `${records.length} projects checked`,
+      })
+    } catch (error) {
+      checks.push({ id: 'registry', state: 'error', detail: error instanceof Error ? error.message : String(error) })
+      checks.push({ id: 'projects', state: 'error', detail: 'Project diagnostics failed' })
+    }
+    return redactValue({ checks, projects })
+  }
+
+  /** Runs or joins the idempotent project bootstrap (operator/DSH settings, audit, bindings and environment). */
+  async bootstrapProject(projectId: string): Promise<void> {
+    if (!this.initialized) await this.ready
+    const project = this.registry.get(projectId)
+    if (!project) throw new Error(`Unknown project: ${projectId}`)
+    await this.ensureProjectBootstrap(project)
+  }
+
+  /** Writes the current project environment (root, execution root, CLIs, blocked commands, managed checkout) and refreshes the host dispatcher. */
+  async syncProjectEnvironment(projectId: string): Promise<void> {
+    if (!this.initialized) await this.ready
+    const project = this.registry.get(projectId)
+    if (!project) throw new Error(`Unknown project: ${projectId}`)
+    await this.ensureProjectEnvironment(project)
+  }
+
+  /** Lists host-level backups stored under `<hostStateDir>/backups/`. */
+  backups(): BackupRecord[] {
+    return this.hostOps?.backups() ?? []
+  }
+
+  /** Filesystem usage snapshot for the host state directory's volume. */
+  diskStatus(): DiskStatus {
+    const stateDir = this.registryStore?.stateDir ?? resolve(this.machine.stateDir)
+    for (const candidate of [stateDir, resolve(stateDir, '..')]) {
+      try {
+        const stats = statfsSync(candidate)
+        const total = Number(stats.blocks) * Number(stats.bsize)
+        const free = Number(stats.bavail) * Number(stats.bsize)
+        if (Number.isFinite(total) && Number.isFinite(free) && total > 0) {
+          const freeRatio = free / total
+          return { freeBytes: free, totalBytes: total, usedRatio: Math.max(0, Math.min(1, 1 - freeRatio)), lowDisk: freeRatio * 100 < 10 }
+        }
+      } catch { /* Try the parent directory. */ }
+    }
+    return { lowDisk: false }
+  }
+
+  /** Creates a consistent host backup of host state files and every registered project database/state; returns its version 2 record. */
+  async backup(label?: string): Promise<BackupRecord> {
+    if (!this.initialized) await this.ready
+    if (!this.hostOps) throw new Error('HostRuntime is not ready')
+    const registry = this.registry
+    await Promise.allSettled([...this.loading.values()])
+    const projects = registry.list().map(project => {
+      const cell = this.cells.get(project.id)
+      const stateDir = registry.stateDirOf(project.id)
+      return {
+        id: project.id,
+        stateDir,
+        databasePath: join(stateDir, 'orchestrator.sqlite'),
+        ...(cell ? { live: { exec: (sql: string) => cell.store.db.exec(sql) } } : {}),
+      }
+    })
+    return this.hostOps.backupHost({ ...(label ? { label } : {}), projects })
+  }
+
+  /** Verifies a host backup's manifest, files, checksums and project SQLite integrity. */
+  async verifyBackup(id: string): Promise<{ ok: boolean; checks: DiagnosticCheck[] }> {
+    if (!this.initialized) await this.ready
+    if (!this.hostOps) throw new Error('HostRuntime is not ready')
+    return this.hostOps.verifyBackup(id)
+  }
+
+  /** Restores a verified host backup into `<hostStateDir>/restore/<id>/`; dry-run is explicit and creates nothing. */
+  async restoreBackup(id: string, options: { dryRun?: boolean; restoreDir?: string } = {}): Promise<RestoreResult> {
+    if (!this.initialized) await this.ready
+    if (!this.hostOps) throw new Error('HostRuntime is not ready')
+    return this.hostOps.restoreBackup(id, {
+      ...(options.restoreDir !== undefined ? { restoreDir: options.restoreDir } : {}),
+      dryRun: options.dryRun === true,
+    })
+  }
+
+  /** Aggregated host and per-project health entries (`projects.<id>.<entry>`) with secrets redacted and env files excluded. */
+  health(): Record<string, Health> {
+    const at = new Date().toISOString()
+    const entries: Record<string, Health> = {}
+    const state = !this.initialized ? 'starting' : this.configured() ? 'ready' : 'paused'
+    entries.runtime = {
+      state,
+      detail: state === 'ready' ? 'Host is ready' : state === 'paused' ? 'Waiting for setup' : 'Host is starting',
+      at,
+    }
+    const registry = this.registryStore
+    if (!registry) return redactValue(entries)
+    for (const project of registry.list()) {
+      const cell = this.cells.get(project.id)
+      if (cell) {
+        for (const [name, health] of Object.entries(cell.health)) entries[`projects.${project.id}.${name}`] = health
+        if (!Object.keys(cell.health).length) {
+          entries[`projects.${project.id}.runtime`] = { state: 'starting', detail: 'Project cell is starting', at }
+        }
+      } else {
+        entries[`projects.${project.id}`] = {
+          state: project.status === 'paused' || project.status === 'archived' ? 'paused' : 'ready',
+          detail: `Project is ${project.status}; cell not loaded`,
+          at,
+        }
+      }
+    }
+    return redactValue(entries)
+  }
+
+  /** Aggregated per-project metrics with `projectId` labels and a global summary, with secrets redacted. */
+  metrics(): { projects: Record<string, unknown>; global: unknown } {
+    const registry = this.registryStore
+    const records = registry?.list() ?? []
+    const projects: Record<string, unknown> = {}
+    const series: Array<Record<string, unknown>> = []
+    const usageRecords: unknown[] = []
+    let inputTokens = 0
+    let outputTokens = 0
+    let requests = 0
+    let durationMs = 0
+    let hasCost = false
+    let estimatedCost = 0
+    let estimated = false
+    for (const project of records) {
+      const cell = this.cells.get(project.id)
+      const scheduler = {
+        active: this.scheduler.active(project.id), queued: this.scheduler.queued(project.id),
+        ...(project.maxWorkers !== undefined ? { maxWorkers: project.maxWorkers } : {}),
+        ...(project.weight !== undefined ? { weight: project.weight } : {}),
+      }
+      if (cell) {
+        const snapshot: Record<string, unknown> = {}
+        for (const [key, entry] of Object.entries(cell.metrics.snapshot())) {
+          const safeKey = redactSecrets(key)
+          const labeled = { ...entry, labels: { ...(entry.labels ?? {}), projectId: project.id } }
+          snapshot[safeKey] = labeled
+          series.push({ projectId: project.id, key: safeKey, ...labeled })
+        }
+        const usage = cell.metrics.usageSummary()
+        inputTokens += usage.inputTokens
+        outputTokens += usage.outputTokens
+        requests += usage.requests
+        durationMs += usage.durationMs
+        if (usage.estimatedCost !== undefined) { hasCost = true; estimatedCost += usage.estimatedCost }
+        if (usage.estimated) estimated = true
+        usageRecords.push(...usage.records)
+        projects[project.id] = {
+          projectId: project.id, status: project.status, loaded: true, snapshot, usage,
+          quota: cell.metrics.quotaConfig() ?? {}, health: cell.metrics.health(), scheduler,
+        }
+      } else {
+        projects[project.id] = {
+          projectId: project.id, status: project.status, loaded: false, snapshot: {},
+          usage: { records: [], inputTokens: 0, outputTokens: 0, requests: 0, durationMs: 0, estimated: false },
+          quota: {}, health: { state: project.status === 'active' ? 'ready' : 'paused', detail: 'Cell is not loaded',
+            series: 0, points: 0, usageRecords: 0, updatedAt: new Date().toISOString() },
+          scheduler,
+        }
+      }
+    }
+    const hostConfig = this.hostConfigStore?.get() ?? { version: 1 }
+    const global = {
+      at: new Date().toISOString(),
+      projectIds: records.map(project => project.id),
+      counts: {
+        registered: records.length,
+        loaded: this.cells.size,
+        active: records.filter(project => project.status === 'active').length,
+        paused: records.filter(project => project.status === 'paused').length,
+        archived: records.filter(project => project.status === 'archived').length,
+      },
+      scheduler: {
+        active: this.scheduler.active(), queued: this.scheduler.queued(),
+        ...(hostConfig.globalMaxWorkers !== undefined ? { maxWorkers: hostConfig.globalMaxWorkers } : {}),
+      },
+      quota: hostConfig,
+      usage: {
+        records: usageRecords, inputTokens, outputTokens, requests, durationMs,
+        ...(hasCost ? { estimatedCost } : {}), estimated,
+      },
+      series,
+    }
+    return redactValue({ projects, global })
   }
 
   private notifyProjectsChanged(): void {

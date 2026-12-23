@@ -93,8 +93,48 @@ def state(url):
         # Keys omitted by another version read as empty so the service is not mistaken for unreachable.
         health, setup = value.get('health') or {}, value.get('setup') or {}
         entries = {name: entry if isinstance(entry, dict) else {} for name, entry in health.items()}
+        # New host state carries project health under `projects.<id>.<entry>` and a project list;
+        # legacy single-project state has only top-level health entries and yields an empty project summary.
+        grouped = {}
+        for name, entry in entries.items():
+            pid = entry_name = None
+            if name.startswith('projects.'):
+                rest = name[len('projects.'):]
+                candidate, dot, leaf = rest.partition('.')
+                if dot and candidate and leaf:
+                    pid, entry_name = candidate, leaf
+            elif name.startswith('projects:'):
+                rest = name[len('projects:'):]
+                candidate, sep, leaf = rest.partition(':')
+                if sep and candidate and leaf:
+                    pid, entry_name = candidate, leaf
+            if pid and entry_name:
+                grouped.setdefault(pid, {})[entry_name] = entry
+        records = value.get('projects') if isinstance(value.get('projects'), list) else []
+        records_by_id = {item.get('id'): item for item in records if isinstance(item, dict) and isinstance(item.get('id'), str)}
+        project_ids = list(records_by_id) + sorted(pid for pid in grouped if pid not in records_by_id)
+        projects = {}
+        for pid in project_ids:
+            project_entries = grouped.get(pid, {})
+            project_health = {name: entry.get('state') for name, entry in project_entries.items()}
+            project_errors = {name: str(entry.get('detail', '')) for name, entry in project_entries.items()
+                              if entry.get('state') == 'error'}
+            if project_errors:
+                project_state = 'error'
+            elif any(item == 'ready' for item in project_health.values()):
+                project_state = 'ready'
+            elif any(item == 'paused' for item in project_health.values()):
+                project_state = 'paused'
+            elif any(item == 'starting' for item in project_health.values()):
+                project_state = 'starting'
+            else:
+                status = (records_by_id.get(pid) or {}).get('status')
+                project_state = 'ready' if status == 'active' else 'paused'
+            projects[pid] = {'status': (records_by_id.get(pid) or {}).get('status'),
+                             'state': project_state, 'health': project_health, 'errors': project_errors}
         return {'health': {name: entry.get('state') for name, entry in entries.items()},
                 'errors': {name: str(entry.get('detail', '')) for name, entry in entries.items() if entry.get('state') == 'error'},
+                'projects': projects,
                 'setup': setup.get('problem'), 'feishu': setup.get('feishuProblem')}
     except (OSError, ValueError, AttributeError):
         return None
@@ -129,8 +169,9 @@ def status(args):
     current = state(args.url) if pids else None
     print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': args.url,
                       'manually_stopped': stopped(args.profile), 'health': current and current['health'],
-                      'errors': current and current['errors'], 'setup': current and current['setup'],
-                      'feishu': current and current['feishu']}, ensure_ascii=False, indent=2))
+                      'errors': current and current['errors'], 'projects': current and current['projects'],
+                      'setup': current and current['setup'], 'feishu': current and current['feishu']},
+                     ensure_ascii=False, indent=2))
     return outcome(pids, current)
 
 

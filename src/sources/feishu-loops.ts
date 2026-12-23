@@ -327,8 +327,9 @@ export class FeishuIngress {
     }
   }
 
-  private drop(botKey: string, chatId: string, direct: boolean, reason = 'unbound, conflicting or archived'): void {
-    this.reportBot(botKey, { state: 'error', detail: `Dropped Feishu event for ${reason} chat ${botKey}:${chatId}${direct ? ' (direct)' : ''}` })
+  /** A dropped event is an error on the bot's projects and marks the shared consumer as failed so a late ready cannot clear it. */
+  private drop(botKey: string, chatId: string, direct: boolean, reason = 'unbound, conflicting or archived'): never {
+    throw new Error(`Dropped Feishu event for ${reason} chat ${botKey}:${chatId}${direct ? ' (direct)' : ''}`)
   }
 
   private async dispatch(botKey: string, bot: FeishuBot, input: unknown): Promise<void> {

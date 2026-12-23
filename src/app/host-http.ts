@@ -2,14 +2,14 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { z } from 'zod'
-import type { HostApi, HostApiResponse, HostQuotaPatch, HostStateView, ProjectQuotaRequest, ProjectQuotaView } from './api.ts'
+import { statSync } from 'node:fs'
+import { join } from 'node:path'
+import type { HostApi, HostApiResponse, HostOpsDiagnostics, HostQuotaPatch, HostStateView, ProjectQuotaRequest, ProjectQuotaView } from './api.ts'
 import type { HostRuntime } from './host.ts'
 import { machineView, routes as projectRoutes, stateView, type StateView } from './http.ts'
 import { decoded, failure, json, match, readBody, RouteError, sameOrigin, type RouteInput } from './http-core.ts'
 import { BindingConflictError } from './entry-bindings.ts'
-import { OpsService } from './ops.ts'
 import { redactValue } from './security.ts'
-import type { Health } from '../sources/host.ts'
 import { isValidProjectId, type ProjectPatch, type ProjectRecord } from './projects.ts'
 
 const ProjectCreateBodySchema = z.object({
@@ -38,6 +38,9 @@ const HostQuotaBodySchema = z.object({
   budgetPeriod: z.enum(['day', 'task', 'workspace']).nullable().optional(),
   softLimit: z.boolean().nullable().optional(),
 }).strict()
+
+const HostBackupBodySchema = z.object({ label: z.string().trim().min(1).max(120).optional() }).strict()
+const HostRestoreBodySchema = z.object({ dryRun: z.boolean().optional() }).strict()
 
 const WorkspaceQuotaSchema = z.object({
   maxWorkers: z.number().int().min(1).max(64).optional(),
@@ -119,15 +122,15 @@ function emptyState(host: HostRuntime): StateView {
   }
 }
 
-/** Aggregates default-cell health with namespaced entries from every other loaded cell. */
-function aggregateHealth(host: HostRuntime, base: Record<string, Health>): Record<string, Health> {
-  const entries: Record<string, Health> = { ...base }
-  if (host.cell('default') === undefined && Object.keys(entries).length === 0) {
+/** Aggregates default-cell legacy health entries with the host's redacted host/project health aggregate. */
+function aggregateHealth(host: HostRuntime, base: Record<string, ReturnType<HostRuntime['health']>[string]>): ReturnType<HostRuntime['health']> {
+  const entries = { ...base }
+  if (host.cell('default') === undefined && Object.keys(base).length === 0) {
     entries.runtime = { state: host.configured() ? 'ready' : 'paused', detail: '', at: new Date().toISOString() }
   }
-  for (const [id, cell] of host.cells) {
-    if (id === 'default') continue
-    for (const [name, health] of Object.entries(cell.health)) entries[`projects.${id}.${name}`] = health
+  for (const [name, health] of Object.entries(host.health())) {
+    if (name === 'runtime' && host.cell('default') !== undefined && base.runtime) continue
+    entries[name] = health
   }
   return entries
 }
@@ -152,13 +155,16 @@ async function projectStateView(host: HostRuntime, id: string): Promise<StateVie
 
 type HostRouteTable = { [K in keyof HostApi]: (input: RouteInput<K>) => HostApiResponse<K> | Promise<HostApiResponse<K>> }
 
-function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
+function hostRoutes(host: HostRuntime): HostRouteTable {
   return {
     'GET state': () => hostStateView(host),
+    'GET health': () => redactValue(host.health()),
     'GET projects': () => redactValue({ items: host.registry.list() }),
     'POST projects': async ({ body }) => {
       const input = ProjectCreateBodySchema.parse(await body())
-      return redactValue(registry(() => host.registry.create(input)))
+      const created = registry(() => host.registry.create(input))
+      await registryAsync(() => host.bootstrapProject(created.id))
+      return redactValue(created)
     },
     'GET projects/:id': ({ params }) => redactValue(requireProject(host, params.id)),
     'PATCH projects/:id': async ({ params, body }) => {
@@ -178,6 +184,7 @@ function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
       if ('repository' in raw) registry(() => validateRepositoryBinding(host, id, patch.repository))
       const hadCell = host.cell(id) !== undefined
       const updated = registry(() => host.registry.update(id, patch))
+      if ('rootPath' in raw) await registryAsync(() => host.syncProjectEnvironment(id))
       if (hadCell && updated.repository !== current.repository) {
         await registryAsync(() => host.reloadCell(id))
       }
@@ -219,7 +226,24 @@ function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
       host.scheduler.refresh()
       return updated
     },
-    'GET ops': () => redactValue(ops().diagnostics()),
+    'GET ops': async () => {
+      const diag = await host.diagnostics()
+      const stateDir = host.registry.stateDir
+      const registryFile = join(stateDir, 'projects.json')
+      let databaseBytes = 0
+      try { databaseBytes = statSync(registryFile).size } catch { /* Registry may not exist yet. */ }
+      const view: HostOpsDiagnostics = {
+        at: new Date().toISOString(), stateDir, databasePath: registryFile, databaseBytes, walBytes: 0,
+        disk: host.diskStatus(), checks: diag.checks, backups: host.backups(), projects: diag.projects,
+      }
+      return redactValue(view)
+    },
+    'GET ops/diagnostics': async () => redactValue(await host.diagnostics()),
+    'GET metrics/aggregate': () => redactValue(host.metrics()),
+    'POST ops/backup': async ({ body }) => redactValue(await host.backup(HostBackupBodySchema.parse(await body()).label)),
+    'POST ops/backups/:id/verify': async ({ params }) => redactValue(await host.verifyBackup(params.id)),
+    'POST ops/backups/:id/restore': async ({ params, body }) => redactValue(await host.restoreBackup(params.id,
+      HostRestoreBodySchema.parse(await body()))),
     'GET projects/:id/state': ({ params }) => projectStateView(host, params.id),
     'PUT projects/:id/metrics/quota': async ({ params, body }) => {
       const id = params.id
@@ -260,12 +284,7 @@ function hostRoutes(host: HostRuntime, ops: () => OpsService): HostRouteTable {
 /** Register host and project management routes on a loopback Web server, delegating legacy unprefixed routes to the default cell. */
 export function registerHostHttp(ctx: Context, host: HostRuntime): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
-  let ops: OpsService | undefined
-  const opsService = (): OpsService => {
-    if (!ops) ops = new OpsService({ stateDir: host.registry.stateDir })
-    return ops
-  }
-  const table = hostRoutes(host, opsService)
+  const table = hostRoutes(host)
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', auth: 'anonymous', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')

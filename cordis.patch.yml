@@ -200,7 +200,7 @@
       config:
         id: dsh-superagent-project
         name: Superagent 项目对话
-        description: Superagent 项目对话专用：在项目目录中直接对话并提交请求；只含只读文件与受限 shell 工具，不供其他用途选择。
+        description: Superagent 项目对话专用：在多项目宿主的项目目录中直接对话并提交请求，与 GitHub/飞书等入口共享项目状态；只含只读文件与受限 shell 工具，不供其他用途选择。
         order: 92
         plugins:
           - id: agent-instructions

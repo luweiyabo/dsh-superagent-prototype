@@ -1,17 +1,31 @@
 /** Deployment operations: diagnostics, consistent SQLite backups, verification, isolated restore, and upgrade checks. */
-import { accessSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import {
+  accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync,
+  statSync, statfsSync, writeFileSync,
+} from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, tooOld } from './migration.ts'
 import type { KVLike } from './metrics.ts'
+import { isValidProjectId } from './projects.ts'
 
-/** Backup manifest written inside each backup directory. */
-export interface BackupManifest {
+/** One project database entry in a multi-project host backup manifest. */
+export interface BackupProjectEntry {
+  id: string
   database: string
-  wal?: string
-  stateFiles?: string[]
+  files?: string[]
+}
+
+/** Backup manifest written inside each backup directory; version 1 is a single-project backup and version 2 is a host backup. */
+export interface BackupManifest {
+  version: 1 | 2
   createdAt: string
-  version: 1
+  database?: string
+  wal?: string
+  projects?: BackupProjectEntry[]
+  stateFiles?: string[]
+  checksums?: Record<string, string>
   label?: string
   schemaVersion?: number
   bytes?: number
@@ -94,6 +108,20 @@ export interface OpsOptions {
   stateFiles?: string[]
 }
 
+/** One registered project supplied to a host backup, with an optional live SQLite executor for coordinated snapshots. */
+export interface HostBackupProject {
+  id: string
+  stateDir: string
+  databasePath: string
+  live?: { exec(sql: string): unknown }
+}
+
+/** Options for {@link OpsService.backupHost}. */
+export interface HostBackupOptions {
+  label?: string
+  projects: readonly HostBackupProject[]
+}
+
 /** Options for {@link OpsService.restoreBackup}. */
 export interface RestoreOptions {
   dryRun?: boolean
@@ -118,7 +146,14 @@ export interface UpgradeCheckResult {
 
 const CONFIG_KEY = 'ops:config'
 const DEFAULT_STATE_FILES = ['workspaces.json', 'ops-config.json']
+const PROJECT_STATE_FILES = ['workspaces.json', 'ops-config.json', 'env.json']
+const HOST_STATE_DEFAULTS: Readonly<Record<string, string>> = {
+  'projects.json': `${JSON.stringify({ version: 1, projects: [] }, null, 2)}\n`,
+  'host-config.json': `${JSON.stringify({ version: 1 }, null, 2)}\n`,
+  'entry-bindings.json': `${JSON.stringify({ version: 1, bindings: [], feishuDefaults: {} }, null, 2)}\n`,
+}
 const WAL_WARN_BYTES = 64 * 1024 * 1024
+const CHECKSUM_PATTERN = /^[0-9a-f]{64}$/i
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -147,6 +182,13 @@ function safeName(value: unknown): value is string {
     && !value.includes('/') && !value.includes('\\') && basename(value) === value
 }
 
+/** Accepts a relative slash-separated path made only of safe basename segments. */
+function safeRelativePath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.includes('\\') || value.includes('\0') || isAbsolute(value)) return false
+  const segments = value.split('/')
+  return segments.every(segment => safeName(segment))
+}
+
 function insideDirectory(root: string, candidate: string): boolean {
   const rel = relative(resolve(root), resolve(candidate))
   return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
@@ -154,6 +196,113 @@ function insideDirectory(root: string, candidate: string): boolean {
 
 function escapeSql(value: string): string {
   return value.replace(/'/g, "''")
+}
+
+function hashFile(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+
+function ensurePrivateDir(path: string): void {
+  mkdirSync(path, { recursive: true, mode: 0o700 })
+  try { chmodSync(path, 0o700) } catch { /* Best effort on filesystems without POSIX modes. */ }
+}
+
+function chmodPrivateFile(path: string): void {
+  try { chmodSync(path, 0o600) } catch { /* Best effort on filesystems without POSIX modes. */ }
+}
+
+function writePrivateFile(path: string, content: string): void {
+  writeFileSync(path, content, { encoding: 'utf8', mode: 0o600 })
+  chmodPrivateFile(path)
+}
+
+function copyPrivateFile(source: string, destination: string): void {
+  ensurePrivateDir(dirname(destination))
+  copyFileSync(source, destination)
+  chmodPrivateFile(destination)
+}
+
+/** Resolves a relative backup path through each component, rejecting symlinks and escapes from the backup root. */
+function containedPath(root: string, relativePath: string): string {
+  if (!safeRelativePath(relativePath)) throw new Error(`Unsafe backup path: ${String(relativePath)}`)
+  const resolvedRoot = resolve(root)
+  const rootStats = lstatSync(resolvedRoot)
+  if (rootStats.isSymbolicLink()) throw new Error(`Refusing symbolic link at ${resolvedRoot}`)
+  if (!rootStats.isDirectory()) throw new Error(`Backup path is not a directory: ${resolvedRoot}`)
+  let current = resolvedRoot
+  for (const segment of relativePath.split('/')) {
+    current = join(current, segment)
+    const stats = lstatSync(current)
+    if (stats.isSymbolicLink()) throw new Error(`Refusing symbolic link at ${current}`)
+  }
+  const realRoot = realpathSync(resolvedRoot)
+  const real = realpathSync(current)
+  if (real === realRoot || !insideDirectory(realRoot, real)) throw new Error(`Backup file escapes its directory: ${relativePath}`)
+  return current
+}
+
+function containedRegularFile(root: string, relativePath: string): { ok: true; path: string } | { ok: false; detail: string } {
+  try {
+    const path = containedPath(root, relativePath)
+    const stats = lstatSync(path)
+    if (!stats.isFile()) return { ok: false, detail: `Backup entry is not a regular file: ${relativePath}` }
+    return { ok: true, path }
+  } catch (error) {
+    return { ok: false, detail: `Unsafe backup file ${relativePath}: ${errorMessage(error)}` }
+  }
+}
+
+function findSymlink(root: string): string | undefined {
+  try {
+    const stats = lstatSync(root)
+    if (stats.isSymbolicLink()) return root
+    if (stats.isDirectory()) {
+      for (const name of readdirSync(root)) {
+        const found = findSymlink(join(root, name))
+        if (found) return found
+      }
+    }
+  } catch {
+    return root
+  }
+  return undefined
+}
+
+/** Checks that no existing component from root through target is a symbolic link or a non-directory. */
+function symlinkInPath(root: string, target: string): string | undefined {
+  const rel = relative(resolve(root), resolve(target))
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined
+  let current = resolve(root)
+  try {
+    if (lstatSync(current).isSymbolicLink()) return `Refusing symbolic link at ${current}`
+  } catch { return undefined }
+  for (const segment of rel.split(sep)) {
+    current = join(current, segment)
+    try {
+      const stats = lstatSync(current)
+      if (stats.isSymbolicLink()) return `Refusing symbolic link at ${current}`
+      if (!stats.isDirectory()) return `Restore path is not a directory: ${current}`
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      return errorMessage(error)
+    }
+  }
+  return undefined
+}
+
+function expectedManifestPayloads(manifest: BackupManifest): string[] {
+  const paths: string[] = []
+  const add = (path: string | undefined): void => {
+    if (path && !paths.includes(path)) paths.push(path)
+  }
+  add(manifest.database)
+  add(manifest.wal)
+  for (const file of manifest.stateFiles ?? []) add(file)
+  for (const project of manifest.projects ?? []) {
+    add(`projects/${project.id}/${project.database}`)
+    for (const file of project.files ?? []) add(`projects/${project.id}/${file}`)
+  }
+  return paths
 }
 
 function resolveOpsConfig(stateDir: string, stored: OpsConfig | undefined, explicit: OpsConfig): ResolvedOpsConfig {
@@ -198,6 +347,19 @@ function backupPayloadBytes(path: string, manifest: Partial<BackupManifest>): nu
   if (Array.isArray(manifest.stateFiles)) {
     for (const file of manifest.stateFiles) if (typeof file === 'string') bytes += fileSize(join(path, file))
   }
+  if (Array.isArray(manifest.projects)) {
+    for (const project of manifest.projects) {
+      if (!isObject(project)) continue
+      if (typeof project.id === 'string' && typeof project.database === 'string') {
+        bytes += fileSize(join(path, 'projects', project.id, project.database))
+      }
+      if (Array.isArray(project.files)) {
+        for (const file of project.files) {
+          if (typeof file === 'string') bytes += fileSize(join(path, 'projects', String(project.id), file))
+        }
+      }
+    }
+  }
   return bytes
 }
 
@@ -224,7 +386,9 @@ function diskDetail(disk: DiskStatus, thresholdPercent: number): string {
 
 /**
  * Provides operational diagnostics, consistent SQLite backups via `VACUUM INTO`, backup verification, isolated restore, and upgrade checks.
- * Restores never overwrite the live database: they preserve a `.pre-restore-<timestamp>` copy and restore into a separate directory for a clean deployment.
+ * Single-project backups use manifest version 1; host backups (`backupHost`) add version 2 manifests with per-project databases,
+ * checksums and private permissions. Restores never overwrite the live database: they restore into a separate directory for a clean
+ * deployment and reject path traversal and symlink escapes.
  */
 export class OpsService {
   private readonly stateDir: string
@@ -372,32 +536,72 @@ export class OpsService {
   private readBackup(id: string): BackupRecord | undefined {
     const path = join(this.current.backupDir, id)
     try {
+      if (!safeName(id) || lstatSync(path).isSymbolicLink()) return undefined
       const raw: unknown = JSON.parse(readFileSync(join(path, 'manifest.json'), 'utf8'))
       if (!isObject(raw)) return undefined
-      const manifest = raw as Partial<BackupManifest>
-      if (manifest.version !== 1 || !safeName(manifest.database) || typeof manifest.createdAt !== 'string') return undefined
-      if (manifest.wal !== undefined && !safeName(manifest.wal)) return undefined
-      if (manifest.stateFiles !== undefined
-        && (!Array.isArray(manifest.stateFiles) || manifest.stateFiles.some(item => !safeName(item)))) return undefined
-      const bytes = typeof manifest.bytes === 'number' && Number.isFinite(manifest.bytes) ? manifest.bytes : backupPayloadBytes(path, manifest)
-      const stateFiles = Array.isArray(manifest.stateFiles) && manifest.stateFiles.length ? manifest.stateFiles : undefined
+      if (raw.version !== 1 && raw.version !== 2) return undefined
+      if (typeof raw.createdAt !== 'string' || raw.createdAt.length === 0) return undefined
+      const manifest: BackupManifest = { version: raw.version, createdAt: raw.createdAt }
+      if (raw.database !== undefined) {
+        if (!safeName(raw.database)) return undefined
+        manifest.database = raw.database
+      }
+      if (raw.version === 1 && manifest.database === undefined) return undefined
+      if (raw.wal !== undefined) {
+        if (!safeName(raw.wal)) return undefined
+        manifest.wal = raw.wal
+      }
+      if (raw.stateFiles !== undefined) {
+        if (!Array.isArray(raw.stateFiles) || raw.stateFiles.some(item => !safeName(item))) return undefined
+        manifest.stateFiles = [...raw.stateFiles] as string[]
+      }
+      if (raw.projects !== undefined) {
+        if (raw.version !== 2 || !Array.isArray(raw.projects)) return undefined
+        const projects: BackupProjectEntry[] = []
+        const seen = new Set<string>()
+        for (const item of raw.projects) {
+          if (!isObject(item)) return undefined
+          if (!isValidProjectId(item.id)) return undefined
+          if (!safeName(item.database)) return undefined
+          if (item.files !== undefined && (!Array.isArray(item.files) || item.files.some(file => !safeName(file)))) return undefined
+          if (seen.has(item.id)) return undefined
+          seen.add(item.id)
+          const entry: BackupProjectEntry = { id: item.id, database: item.database }
+          if (Array.isArray(item.files) && item.files.length) entry.files = [...item.files] as string[]
+          projects.push(entry)
+        }
+        manifest.projects = projects
+      }
+      if (raw.checksums !== undefined) {
+        if (raw.version !== 2 || !isObject(raw.checksums)) return undefined
+        const checksums: Record<string, string> = {}
+        for (const [key, value] of Object.entries(raw.checksums)) {
+          if (!safeRelativePath(key) || typeof value !== 'string' || !CHECKSUM_PATTERN.test(value)) return undefined
+          checksums[key] = value
+        }
+        manifest.checksums = checksums
+      }
+      if (raw.label !== undefined) {
+        if (typeof raw.label !== 'string') return undefined
+        manifest.label = raw.label
+      }
+      if (raw.schemaVersion !== undefined) {
+        if (typeof raw.schemaVersion !== 'number' || !Number.isFinite(raw.schemaVersion)) return undefined
+        manifest.schemaVersion = raw.schemaVersion
+      }
+      if (raw.bytes !== undefined) {
+        if (typeof raw.bytes !== 'number' || !Number.isFinite(raw.bytes)) return undefined
+        manifest.bytes = raw.bytes
+      }
+      const bytes = typeof manifest.bytes === 'number' ? manifest.bytes : backupPayloadBytes(path, manifest)
       return {
         id,
-        ...(typeof manifest.label === 'string' ? { label: manifest.label } : {}),
+        ...(manifest.label !== undefined ? { label: manifest.label } : {}),
         at: manifest.createdAt,
         path,
         bytes,
-        ...(typeof manifest.schemaVersion === 'number' ? { schemaVersion: manifest.schemaVersion } : {}),
-        manifest: {
-          database: manifest.database,
-          ...(typeof manifest.wal === 'string' ? { wal: manifest.wal } : {}),
-          ...(stateFiles && stateFiles.length ? { stateFiles } : {}),
-          createdAt: manifest.createdAt,
-          version: 1,
-          ...(typeof manifest.label === 'string' ? { label: manifest.label } : {}),
-          ...(typeof manifest.schemaVersion === 'number' ? { schemaVersion: manifest.schemaVersion } : {}),
-          ...(typeof manifest.bytes === 'number' ? { bytes: manifest.bytes } : {}),
-        },
+        ...(manifest.schemaVersion !== undefined ? { schemaVersion: manifest.schemaVersion } : {}),
+        manifest,
       }
     } catch {
       return undefined
@@ -432,7 +636,10 @@ export class OpsService {
     if (this.store?.db) {
       try {
         this.store.db.exec(`VACUUM INTO '${escapeSql(target)}'`)
-        if (existsSync(target) && fileSize(target) > 0) return { ok: true }
+        if (existsSync(target) && fileSize(target) > 0) {
+          chmodPrivateFile(target)
+          return { ok: true }
+        }
       } catch {
         // Fall back to a checkpointed file copy when VACUUM INTO is unavailable.
       }
@@ -443,10 +650,13 @@ export class OpsService {
         try { this.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch { /* ignore */ }
       }
       copyFileSync(this.databasePath, target)
+      chmodPrivateFile(target)
       const liveWal = `${this.databasePath}-wal`
       if (existsSync(liveWal) && fileSize(liveWal) > 0) {
         const walName = `${databaseFile}-wal`
-        copyFileSync(liveWal, join(backupDir, walName))
+        const destination = join(backupDir, walName)
+        copyFileSync(liveWal, destination)
+        chmodPrivateFile(destination)
         return { ok: true, wal: walName }
       }
       return { ok: true }
@@ -455,14 +665,71 @@ export class OpsService {
     }
   }
 
-  /** Creates a consistent backup directory with a manifest, optional non-sensitive state files, and retention pruning. */
+  private snapshotProjectDatabase(databasePath: string, liveExec: ((sql: string) => unknown) | undefined, target: string,
+    backupDir: string, databaseFile: string): { ok: boolean; extraFiles?: string[] } {
+    const vacuumSql = `VACUUM INTO '${escapeSql(target)}'`
+    const succeeded = (): boolean => {
+      if (!existsSync(target) || fileSize(target) <= 0) return false
+      chmodPrivateFile(target)
+      return true
+    }
+    if (liveExec) {
+      try {
+        liveExec(vacuumSql)
+        if (succeeded()) return { ok: true }
+      } catch { /* Fall through to checkpoint/copy. */ }
+    }
+    if (!existsSync(databasePath)) return { ok: false }
+    if (!liveExec) {
+      let db: DatabaseSync | undefined
+      try {
+        db = new DatabaseSync(databasePath)
+        try {
+          db.exec(vacuumSql)
+          if (succeeded()) return { ok: true }
+        } catch { /* Fall through to checkpoint/copy. */ }
+      } catch {
+        // Fall through to checkpoint/copy.
+      } finally {
+        try { db?.close() } catch { /* ignore */ }
+      }
+    }
+    try {
+      if (liveExec) {
+        try { liveExec('PRAGMA wal_checkpoint(TRUNCATE)') } catch { /* ignore */ }
+      } else {
+        let db: DatabaseSync | undefined
+        try {
+          db = new DatabaseSync(databasePath)
+          try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch { /* ignore */ }
+        } finally {
+          try { db?.close() } catch { /* ignore */ }
+        }
+      }
+      copyFileSync(databasePath, target)
+      chmodPrivateFile(target)
+      const liveWal = `${databasePath}-wal`
+      if (existsSync(liveWal) && fileSize(liveWal) > 0) {
+        const walName = `${databaseFile}-wal`
+        const destination = join(backupDir, walName)
+        copyFileSync(liveWal, destination)
+        chmodPrivateFile(destination)
+        return { ok: true, extraFiles: [walName] }
+      }
+      return { ok: true }
+    } catch {
+      return { ok: false }
+    }
+  }
+
+  /** Creates a consistent single-project backup directory with a version 1 manifest, optional non-sensitive state files, and retention pruning. */
   backup(label?: string): BackupRecord {
     const at = this.clock()
     const backupRoot = this.current.backupDir
-    mkdirSync(backupRoot, { recursive: true })
+    ensurePrivateDir(backupRoot)
     const id = this.nextBackupId(at)
     const path = join(backupRoot, id)
-    mkdirSync(path, { recursive: true })
+    ensurePrivateDir(path)
     const databaseFile = 'orchestrator.sqlite'
     const targetDatabase = join(path, databaseFile)
     const snapshot = this.snapshotDatabase(targetDatabase, path, databaseFile)
@@ -477,8 +744,7 @@ export class OpsService {
       try {
         if (!existsSync(source) || !statSync(source).isFile()) continue
         const destination = join(path, name)
-        mkdirSync(dirname(destination), { recursive: true })
-        copyFileSync(source, destination)
+        copyPrivateFile(source, destination)
         copiedState.push(name)
       } catch {
         // Optional state files that cannot be read do not block the database backup.
@@ -498,7 +764,7 @@ export class OpsService {
       ...(schemaVersion !== undefined ? { schemaVersion } : {}),
       bytes,
     }
-    writeFileSync(join(path, 'manifest.json'), JSON.stringify(manifest, null, 2))
+    writePrivateFile(join(path, 'manifest.json'), JSON.stringify(manifest, null, 2))
     this.pruneBackups()
     return {
       id,
@@ -508,6 +774,110 @@ export class OpsService {
       bytes,
       ...(schemaVersion !== undefined ? { schemaVersion } : {}),
       manifest,
+    }
+  }
+
+  /**
+   * Creates a consistent host backup with a version 2 manifest under `<stateDir>/backups/<id>/`. Copies host state files
+   * (such as `projects.json`, `host-config.json` and `entry-bindings.json`), each project's database and safe project
+   * state files, and records SHA-256 checksums for every payload file.
+   */
+  backupHost(options: HostBackupOptions): BackupRecord {
+    const projects = options.projects ?? []
+    const seen = new Set<string>()
+    for (const project of projects) {
+      if (!isValidProjectId(project.id)) throw new Error(`Invalid project id: ${String(project.id)}`)
+      if (seen.has(project.id)) throw new Error(`Duplicate project id: ${project.id}`)
+      seen.add(project.id)
+    }
+    const at = this.clock()
+    const backupRoot = this.current.backupDir
+    ensurePrivateDir(backupRoot)
+    const id = this.nextBackupId(at)
+    const path = join(backupRoot, id)
+    ensurePrivateDir(path)
+    const checksums: Record<string, string> = {}
+    let bytes = 0
+    const recordChecksum = (relativePath: string, absolutePath: string): void => {
+      try {
+        const hash = hashFile(absolutePath)
+        checksums[relativePath] = hash
+        bytes += fileSize(absolutePath)
+      } catch { /* Optional files are not checksummed. */ }
+    }
+    try {
+      const copiedState: string[] = []
+      for (const name of this.stateFiles) {
+        if (!name || !safeName(name)) continue
+        const source = join(this.stateDir, name)
+        try {
+          const destination = join(path, name)
+          if (existsSync(source) && !lstatSync(source).isSymbolicLink() && lstatSync(source).isFile()) {
+            copyPrivateFile(source, destination)
+          } else if (HOST_STATE_DEFAULTS[name] !== undefined) {
+            writePrivateFile(destination, HOST_STATE_DEFAULTS[name]!)
+          } else continue
+          copiedState.push(name)
+          recordChecksum(name, destination)
+        } catch {
+          // Optional host state files that cannot be read do not block the database backup.
+        }
+      }
+      const projectEntries: BackupProjectEntry[] = []
+      for (const project of projects) {
+        if (!existsSync(project.databasePath)) continue
+        const projectBackupDir = join(path, 'projects', project.id)
+        ensurePrivateDir(projectBackupDir)
+        const databaseFile = 'orchestrator.sqlite'
+        const targetDatabase = join(projectBackupDir, databaseFile)
+        const snapshot = this.snapshotProjectDatabase(project.databasePath, project.live?.exec, targetDatabase, projectBackupDir, databaseFile)
+        if (!snapshot.ok) throw new Error(`Cannot back up project database at ${project.databasePath}`)
+        recordChecksum(`projects/${project.id}/${databaseFile}`, targetDatabase)
+        const copiedFiles: string[] = []
+        for (const name of PROJECT_STATE_FILES) {
+          const source = join(project.stateDir, name)
+          try {
+            if (!existsSync(source) || lstatSync(source).isSymbolicLink() || !lstatSync(source).isFile()) continue
+            const destination = join(projectBackupDir, name)
+            copyPrivateFile(source, destination)
+            copiedFiles.push(name)
+            recordChecksum(`projects/${project.id}/${name}`, destination)
+          } catch {
+            // Optional project state files do not block the host backup.
+          }
+        }
+        for (const extra of snapshot.extraFiles ?? []) {
+          if (!copiedFiles.includes(extra)) copiedFiles.push(extra)
+          recordChecksum(`projects/${project.id}/${extra}`, join(projectBackupDir, extra))
+        }
+        projectEntries.push({
+          id: project.id,
+          database: databaseFile,
+          ...(copiedFiles.length ? { files: copiedFiles } : {}),
+        })
+      }
+      const manifest: BackupManifest = {
+        version: 2,
+        createdAt: at,
+        ...(copiedState.length ? { stateFiles: copiedState } : {}),
+        projects: projectEntries,
+        checksums,
+        ...(options.label ? { label: options.label } : {}),
+        bytes,
+      }
+      writePrivateFile(join(path, 'manifest.json'), JSON.stringify(manifest, null, 2))
+      this.pruneBackups()
+      return {
+        id,
+        ...(options.label ? { label: options.label } : {}),
+        at,
+        path,
+        bytes,
+        manifest,
+      }
+    } catch (error) {
+      try { rmSync(path, { recursive: true, force: true }) } catch { /* ignore */ }
+      throw error
     }
   }
 
@@ -545,7 +915,112 @@ export class OpsService {
     }
   }
 
-  /** Verifies a backup's manifest, files, and SQLite integrity without modifying the source database. */
+  private verifySingleProjectBackup(record: BackupRecord, checks: DiagnosticCheck[]): void {
+    const manifest = record.manifest
+    const database = manifest.database!
+    const databaseFile = containedRegularFile(record.path, database)
+    const databaseBytes = databaseFile.ok ? fileSize(databaseFile.path) : 0
+    if (!databaseFile.ok) {
+      checks.push({ id: 'database', state: 'error', detail: databaseFile.detail })
+    } else if (databaseBytes <= 0) {
+      checks.push({ id: 'database', state: 'error', detail: `Backup database missing or empty: ${database}` })
+    } else {
+      checks.push({ id: 'database', state: 'ok', detail: `Backup database present (${databaseBytes} bytes)` })
+    }
+    if (manifest.wal) {
+      const walFile = containedRegularFile(record.path, manifest.wal)
+      const walBytes = walFile.ok ? fileSize(walFile.path) : 0
+      checks.push(walFile.ok && walBytes > 0
+        ? { id: 'wal', state: 'ok', detail: `Backup WAL present (${walBytes} bytes)` }
+        : { id: 'wal', state: 'error', detail: walFile.ok ? `Backup WAL missing or empty: ${manifest.wal}` : walFile.detail })
+    }
+    if (manifest.stateFiles?.length) {
+      const missing: string[] = []
+      for (const file of manifest.stateFiles) {
+        const contained = containedRegularFile(record.path, file)
+        if (!contained.ok) missing.push(contained.detail)
+        else if (!existsSync(contained.path)) missing.push(file)
+      }
+      checks.push(missing.length
+        ? { id: 'stateFiles', state: 'error', detail: `Backup state files missing or unsafe: ${missing.join(', ')}` }
+        : { id: 'stateFiles', state: 'ok', detail: `Backup state files present: ${manifest.stateFiles.join(', ')}` })
+    }
+    if (databaseFile.ok && databaseBytes > 0) {
+      checks.push(this.sqliteIntegrityCheck(databaseFile.path, 'integrity', 'SQLite integrity check passed'))
+    }
+  }
+
+  private verifyHostBackup(record: BackupRecord, checks: DiagnosticCheck[]): void {
+    const manifest = record.manifest
+    const symlink = findSymlink(record.path)
+    if (symlink) checks.push({ id: 'symlinks', state: 'error', detail: `Refusing symbolic link at ${symlink}` })
+    if (manifest.database) {
+      const databaseFile = containedRegularFile(record.path, manifest.database)
+      const databaseBytes = databaseFile.ok ? fileSize(databaseFile.path) : 0
+      if (!databaseFile.ok || databaseBytes <= 0) {
+        checks.push({ id: 'database', state: 'error', detail: databaseFile.ok ? `Backup database missing or empty: ${manifest.database}` : databaseFile.detail })
+      } else {
+        checks.push({ id: 'database', state: 'ok', detail: `Backup database present (${databaseBytes} bytes)` })
+        checks.push(this.sqliteIntegrityCheck(databaseFile.path, 'integrity', 'SQLite integrity check passed'))
+      }
+      if (manifest.wal) {
+        const walFile = containedRegularFile(record.path, manifest.wal)
+        const walBytes = walFile.ok ? fileSize(walFile.path) : 0
+        checks.push(walFile.ok && walBytes > 0
+          ? { id: 'wal', state: 'ok', detail: `Backup WAL present (${walBytes} bytes)` }
+          : { id: 'wal', state: 'error', detail: walFile.ok ? `Backup WAL missing or empty: ${manifest.wal}` : walFile.detail })
+      }
+    }
+    if (manifest.stateFiles?.length) {
+      const errors: string[] = []
+      for (const file of manifest.stateFiles) {
+        const contained = containedRegularFile(record.path, file)
+        if (!contained.ok) errors.push(contained.detail)
+      }
+      checks.push(errors.length
+        ? { id: 'stateFiles', state: 'error', detail: `Backup state files missing or unsafe: ${errors.join(', ')}` }
+        : { id: 'stateFiles', state: 'ok', detail: `Backup state files present: ${manifest.stateFiles.join(', ')}` })
+    }
+    for (const project of manifest.projects ?? []) {
+      const errors: string[] = []
+      const databaseRelative = `projects/${project.id}/${project.database}`
+      const databaseFile = containedRegularFile(record.path, databaseRelative)
+      const databaseBytes = databaseFile.ok ? fileSize(databaseFile.path) : 0
+      if (!databaseFile.ok) errors.push(databaseFile.detail)
+      else if (databaseBytes <= 0) errors.push(`Backup database missing or empty: ${databaseRelative}`)
+      for (const file of project.files ?? []) {
+        const contained = containedRegularFile(record.path, `projects/${project.id}/${file}`)
+        if (!contained.ok) errors.push(contained.detail)
+      }
+      checks.push(errors.length
+        ? { id: `projects:${project.id}`, state: 'error', detail: errors.join('; ') }
+        : { id: `projects:${project.id}`, state: 'ok', detail: `Project ${project.id} backup present (${databaseBytes} bytes)` })
+      if (databaseFile.ok && databaseBytes > 0) {
+        checks.push(this.sqliteIntegrityCheck(databaseFile.path, `integrity:${project.id}`, `SQLite integrity check passed for project ${project.id}`))
+      }
+    }
+    if (manifest.checksums) {
+      const errors: string[] = []
+      const expected = expectedManifestPayloads(manifest)
+      for (const relativePath of expected) {
+        if (!Object.hasOwn(manifest.checksums, relativePath)) errors.push(`Missing checksum for ${relativePath}`)
+      }
+      for (const [relativePath, expectedHash] of Object.entries(manifest.checksums)) {
+        const contained = containedRegularFile(record.path, relativePath)
+        if (!contained.ok) { errors.push(contained.detail); continue }
+        try {
+          if (hashFile(contained.path) !== expectedHash.toLowerCase()) errors.push(`Checksum mismatch for ${relativePath}`)
+        } catch (error) {
+          errors.push(`Cannot read ${relativePath}: ${errorMessage(error)}`)
+        }
+      }
+      checks.push(errors.length
+        ? { id: 'checksums', state: 'error', detail: errors.join('; ') }
+        : { id: 'checksums', state: 'ok', detail: `Verified ${Object.keys(manifest.checksums).length} file checksums` })
+    }
+  }
+
+  /** Verifies a backup's manifest, files, checksums, and SQLite integrity without modifying the source database. */
   verifyBackup(id: string): { ok: boolean; checks: DiagnosticCheck[] } {
     if (!id || id !== basename(id) || id === '.' || id === '..') {
       return { ok: false, checks: [{ id: 'manifest', state: 'error', detail: `Invalid backup id: ${id}` }] }
@@ -554,27 +1029,11 @@ export class OpsService {
     if (!record) {
       return { ok: false, checks: [{ id: 'manifest', state: 'error', detail: `Backup ${id} not found or manifest is invalid` }] }
     }
-    const checks: DiagnosticCheck[] = [{ id: 'manifest', state: 'ok', detail: `Manifest version 1 created at ${record.manifest.createdAt}` }]
-    const databasePath = join(record.path, record.manifest.database)
-    const databaseBytes = fileSize(databasePath)
-    if (!existsSync(databasePath) || databaseBytes <= 0) {
-      checks.push({ id: 'database', state: 'error', detail: `Backup database missing or empty: ${record.manifest.database}` })
-    } else {
-      checks.push({ id: 'database', state: 'ok', detail: `Backup database present (${databaseBytes} bytes)` })
-    }
-    if (record.manifest.wal) {
-      const walBytes = fileSize(join(record.path, record.manifest.wal))
-      checks.push(walBytes > 0
-        ? { id: 'wal', state: 'ok', detail: `Backup WAL present (${walBytes} bytes)` }
-        : { id: 'wal', state: 'error', detail: `Backup WAL missing or empty: ${record.manifest.wal}` })
-    }
-    if (record.manifest.stateFiles?.length) {
-      const missing = record.manifest.stateFiles.filter(file => !existsSync(join(record.path, file)))
-      checks.push(missing.length
-        ? { id: 'stateFiles', state: 'error', detail: `Backup state files missing: ${missing.join(', ')}` }
-        : { id: 'stateFiles', state: 'ok', detail: `Backup state files present: ${record.manifest.stateFiles.join(', ')}` })
-    }
-    if (existsSync(databasePath)) checks.push(this.sqliteIntegrityCheck(databasePath, 'integrity', 'SQLite integrity check passed'))
+    const checks: DiagnosticCheck[] = [{
+      id: 'manifest', state: 'ok', detail: `Manifest version ${record.manifest.version} created at ${record.manifest.createdAt}`,
+    }]
+    if (record.manifest.version === 1) this.verifySingleProjectBackup(record, checks)
+    else this.verifyHostBackup(record, checks)
     return { ok: checks.every(check => check.state !== 'error'), checks }
   }
 
@@ -586,9 +1045,25 @@ export class OpsService {
     return candidate
   }
 
+  private restoreCopy(recordRoot: string, relativePath: string, destination: string): void {
+    const contained = containedRegularFile(recordRoot, relativePath)
+    if (!contained.ok) throw new Error(contained.detail)
+    const unsafeParent = symlinkInPath(this.stateDir, dirname(destination))
+    if (unsafeParent !== undefined) throw new Error(unsafeParent)
+    try {
+      if (lstatSync(destination).isSymbolicLink()) throw new Error(`Refusing symbolic link at ${destination}`)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    ensurePrivateDir(dirname(destination))
+    copyFileSync(contained.path, destination)
+    chmodPrivateFile(destination)
+  }
+
   /**
    * Restores a verified backup into a separate directory (default `<stateDir>/restore/<id>`), never overwriting the live database.
    * Dry-run is the default; a real restore first preserves the current database as `.pre-restore-<timestamp>` when it exists.
+   * Version 2 host backups restore host state files and each project's database and state files under `projects/<id>/`.
    */
   async restoreBackup(id: string, options: RestoreOptions = {}): Promise<RestoreResult> {
     const dryRun = options.dryRun ?? true
@@ -614,6 +1089,10 @@ export class OpsService {
       || insideDirectory(targetDir, liveDatabase)) {
       return { restored: false, checks: [...verification.checks, { id: 'restore', state: 'error',
         detail: 'Restore directory must not overlap the live state or database' }] }
+    }
+    const unsafeTarget = symlinkInPath(this.stateDir, targetDir)
+    if (unsafeTarget !== undefined) {
+      return { restored: false, checks: [...verification.checks, { id: 'restore', state: 'error', detail: unsafeTarget }] }
     }
     const checks = [...verification.checks]
     if (dryRun) {
@@ -648,23 +1127,48 @@ export class OpsService {
       checks.push({ id: 'preRestore', state: 'ok', detail: 'No current database to preserve' })
     }
     try {
-      mkdirSync(targetDir, { recursive: true })
-      copyFileSync(join(record.path, record.manifest.database), join(targetDir, record.manifest.database))
-      if (record.manifest.wal) {
-        const sourceWal = join(record.path, record.manifest.wal)
-        if (existsSync(sourceWal)) copyFileSync(sourceWal, join(targetDir, record.manifest.wal))
+      ensurePrivateDir(targetDir)
+      if (record.manifest.version === 1) {
+        const manifest = record.manifest
+        const database = manifest.database!
+        this.restoreCopy(record.path, database, join(targetDir, database))
+        if (manifest.wal) this.restoreCopy(record.path, manifest.wal, join(targetDir, manifest.wal))
+        for (const file of manifest.stateFiles ?? []) {
+          if (existsSync(join(record.path, file))) this.restoreCopy(record.path, file, join(targetDir, file))
+        }
+        const restoredDatabase = join(targetDir, database)
+        const integrity = this.sqliteIntegrityCheck(restoredDatabase, 'restore', `Restored to ${targetDir}`)
+        checks.push(integrity)
+        const ok = checks.every(check => check.state !== 'error')
+        return { restored: ok, ...(ok ? { path: targetDir } : {}), checks }
       }
-      for (const file of record.manifest.stateFiles ?? []) {
-        const source = join(record.path, file)
-        if (!existsSync(source)) continue
-        const destination = join(targetDir, file)
-        mkdirSync(dirname(destination), { recursive: true })
-        copyFileSync(source, destination)
+      const manifest = record.manifest
+      if (manifest.database) {
+        this.restoreCopy(record.path, manifest.database, join(targetDir, manifest.database))
+        if (manifest.wal) this.restoreCopy(record.path, manifest.wal, join(targetDir, manifest.wal))
       }
-      const restoredDatabase = join(targetDir, record.manifest.database)
-      const integrity = this.sqliteIntegrityCheck(restoredDatabase, 'restore', `Restored to ${targetDir}`)
-      checks.push(integrity)
-      const ok = checks.every(check => check.state !== 'error')
+      for (const file of manifest.stateFiles ?? []) this.restoreCopy(record.path, file, join(targetDir, file))
+      const integrityErrors: DiagnosticCheck[] = []
+      for (const project of manifest.projects ?? []) {
+        const projectTarget = join(targetDir, 'projects', project.id)
+        ensurePrivateDir(projectTarget)
+        const databaseRelative = `projects/${project.id}/${project.database}`
+        const databaseTarget = join(projectTarget, project.database)
+        this.restoreCopy(record.path, databaseRelative, databaseTarget)
+        for (const file of project.files ?? []) {
+          this.restoreCopy(record.path, `projects/${project.id}/${file}`, join(projectTarget, file))
+        }
+        const integrity = this.sqliteIntegrityCheck(databaseTarget, `integrity:${project.id}`, `SQLite integrity check passed for project ${project.id}`)
+        integrityErrors.push(integrity)
+        checks.push(integrity)
+      }
+      if (manifest.database) {
+        const integrity = this.sqliteIntegrityCheck(join(targetDir, manifest.database), 'integrity', 'SQLite integrity check passed')
+        integrityErrors.push(integrity)
+        checks.push(integrity)
+      }
+      const ok = checks.every(check => check.state !== 'error') && integrityErrors.every(check => check.state !== 'error')
+      checks.push({ id: 'restore', state: ok ? 'ok' : 'error', detail: ok ? `Restored to ${targetDir}` : `Restore failed for ${id}` })
       return { restored: ok, ...(ok ? { path: targetDir } : {}), checks }
     } catch (error) {
       checks.push({ id: 'restore', state: 'error', detail: `Restore failed: ${errorMessage(error)}` })

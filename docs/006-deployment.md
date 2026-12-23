@@ -10,6 +10,14 @@ Use this guide to install, configure and operate dsh-superagent. It covers accou
 
 Plugin configuration holds the state directory and machine limits. Use the panel for everything else: Sources for the repository and accounts, Policy for allowed lists, and Execution for worker directories and commands.
 
+### Projects and DSH chat entry
+
+The host runs one process and one panel but keeps each project isolated. A project has an id, a display name, a canonical local `rootPath`, a status (`active`, `paused`, `archived`), an optional GitHub repository (one non-archived project per repository, case-insensitive), and per-project capacity (`maxWorkers`, `weight`). Project state lives under `<stateDir>/projects/<projectId>/` (its own `orchestrator.sqlite`, `env.json`, `gitconfig`, `work/`, and optionally a managed checkout at `repo/`); the host root keeps the registry (`projects.json`), host configuration (`host-config.json`), entry bindings (`entry-bindings.json`), shared `worker-bin/` dispatcher and `worker-gitconfig`.
+
+Create and manage projects from the panel's **Projects** dialog or the host API. Creating a project validates non-overlapping roots/repositories, creates its state directory, and bootstraps the project database: an explicit `operatorId` (default `local-operator`), its `dsh` Source allowlist entry, and an audit event are written together in one transaction; the project environment (`env.json`) is written with the resolved CLI paths, blocked commands, execution root, gitconfig path, worker shim directory and managed checkout, and the shared dispatcher/gitconfig are refreshed. A legacy/default project migrated without a `rootPath` remains usable for existing GitHub, Feishu, manual and legacy API traffic, but opening a project main Session is refused until a directory is bound.
+
+A project's visible DSH chat Session is created in the project root's DSH Workspace with the `dsh-superagent-project` preset (read-only file tools and restricted shell). Extra project chat Sessions bind as entry Sessions with request/read/status tools only; they are not alternate brains. Direct chat requests become `dsh` Source Triggers under the project's `operatorId`; the primary brain is lease-fenced and hands over to a headless fallback in the project state directory if the primary is archived or unavailable, then restores from a checkpoint when reopened. Remove `operatorId` from the `dsh` Policy allowlist to revoke chat-originated requests.
+
 ### Permissions and isolation
 
 The bundle defines `dsh-superagent-worker` for Executors and `dsh-superagent-router` for the main Session. They are internal presets intended only for dsh-superagent; the plugin hides them from user-facing preset listings. Do not disable their configuration rows: the application needs them to create and resume its Sessions.
@@ -92,7 +100,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
+| `stateDir` | yes | Absolute path: the host registry/config/bindings, shared command shims in `worker-bin`, the agent's git configuration, host `backups/`/`restore/`, and each project under `projects/<project id>/` (its database, environment, gitconfig and default Ticket/work directories). Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
@@ -108,7 +116,7 @@ scripts/dsh-superagent status
 
 `stop` and `restart` request graceful shutdown and wait up to five minutes for Executors. They never force-kill the process or touch other tmux sessions.
 
-`status` prints process ids, health and setup problems. For a different profile or port, use `--profile` and `--url`, or set `DSH_SUPERAGENT_PROFILE` and `DSH_SUPERAGENT_URL`.
+`status` prints process ids, host health, project health summaries (`projects` keyed by project id, with `status`, `state`, `health` and `errors`), per-entry errors and setup problems. It reads both the multi-project host state shape (`projects.<id>.<entry>` health keys plus `projects`) and legacy single-project state shapes. For a different profile or port, use `--profile` and `--url`, or set `DSH_SUPERAGENT_PROFILE` and `DSH_SUPERAGENT_URL`.
 
 `status`, `start` and `restart` exit with one of four codes:
 
@@ -164,6 +172,10 @@ Send requests to `http://127.0.0.1:<port>/orchestrator/api/` with `x-orchestrato
 
 API saves have the panel's permissions. They can change execution environment and setup account fields, unlike saves made through the main Session's tools.
 
+Host-level routes sit directly under `/orchestrator/api/`: project registry CRUD (`GET/POST projects`, `GET/PATCH/DELETE projects/:id`), lifecycle actions (`POST projects/:id/action` with `pause`/`resume`/`archive`/`restore`/`open-main-session`), host state (`GET state`), aggregated redacted health (`GET health`), host quota (`GET/PUT metrics/quota`), aggregated metrics with `projectId` labels (`GET metrics/aggregate`), and host operations (`GET ops`, `GET ops/diagnostics`, `POST ops/backup`, `POST ops/backups/:id/verify`, `POST ops/backups/:id/restore`). Project-scoped routes mirror the legacy routes under `/orchestrator/api/projects/:id/…` (state, overview, settings, sources, tickets, threads, decisions, metrics, security, ops, sessions, cleanup, watchdog, notifications, manual/intake and GitHub diagnostics); archived projects answer 409 without loading a cell, paused projects load behind their pause gate, and malformed project ids answer 400. Legacy unprefixed routes delegate to the default project when present. All routes require the loopback host, `x-orchestrator-request: 1`, and same-origin `Origin` when supplied; errors, health, audit and aggregated responses redact secrets and never include `env.json` contents.
+
+Project scoped routes include project operations: `GET ops` diagnostics, `POST ops/backup`, `POST ops/backups/:id/verify`, `POST ops/backups/:id/restore` (dry-run by default for project ops), and `GET ops/upgrade-check`. Project backups live under `<stateDir>/projects/<project id>/backups/` and restores under that project's `restore/`, separate from host backups. Host `POST ops/backup` writes a version 2 manifest under `<stateDir>/backups/<id>/` containing `projects.json`, `host-config.json`, `entry-bindings.json`, each registered project's database and safe state files (`workspaces.json`, `ops-config.json`, `env.json`), and SHA-256 checksums, with 0700 directories and 0600 files. Host verification checks manifest schema, path safety (safe basenames, valid project ids, no absolute/`..`/symlink escapes), checksums, and SQLite integrity per project. Host restore defaults to a real restore into `<stateDir>/restore/<id>/` (never overwriting live state); pass `{"dryRun": true}` to preview without creating the directory. Restores reject symlink/path escapes. Backups cover databases and configuration/state, not project worktrees or DSH Session logs.
+
 The header's **Operations** dialog uses additional loopback routes under the same prefix for the governance services: context snapshots/checkpoints and physical Session rollover (`GET context`, `POST context/checkpoint`, `POST context/rollover`), isolated workspaces (`GET/POST workspaces`, `POST workspaces/:id/switch`, `POST workspaces/:id/action`, export/import/delete), Chat Intake (`GET intake`, `PUT intake/config`, `POST intake/sessions…`), the manual non-code Source (`POST manual/triggers`, `PUT manual/config`, `GET manual/messages`), security redaction/audit configuration (`GET security`, `PUT security/config`), notification levels and deduplication (`GET/PUT notifications`), metrics/quotas (`GET metrics`, `PUT metrics/quota`), Watchdog findings and actions (`GET watchdog`, `POST watchdog/scan`, `PUT watchdog/config`, `POST watchdog/act`), Worker cleanup (`GET cleanup`, `POST cleanup/plan`, `POST cleanup/run`, `PUT cleanup/config`, `POST cleanup/workspaces`), backups/diagnostics (`GET ops`, `POST ops/backup`, verify/restore, `GET ops/upgrade-check`), Session lists/transcripts (`GET sessions`, `GET sessions/:id/transcript`, `GET sessions/:id/open`), and GitHub connection diagnostics (`GET github/diagnostics`).
 
 Agents may rely on these routes and fields. The other routes in `src/app/api.ts` serve the panel and change with it.
@@ -184,13 +196,17 @@ Health entries are grouped by responsibility:
 
 | Entry | Reports |
 | --- | --- |
-| `runtime` | The application itself |
-| `models` | Sessions waiting on a model-budget retry |
-| `evals` | Unavailable Evals from the last hour with no later judgement or dismissal |
+| `runtime` | The host/application itself |
+| `projects.<id>.<entry>` | One loaded project cell's `runtime`, `models`, `evals`, Effect kinds, `worker`, Sources, syncs and other health entries, namespaced by project id; a failing project never hides another project's ready entries |
+| `projects.<id>` | A registered project whose cell is not loaded (active ready summary, or paused/archived status) |
+| `models` | (legacy/default cell summary) Sessions waiting on a model-budget retry |
+| `evals` | (legacy/default cell summary) Unavailable Evals from the last hour with no later judgement or dismissal |
 | `assessment`, `launch`, `delivery`, `relay`, `notice`, `reply` | Stored work described in [003 Execution](003-execution.md); delivery counts waiting work, while reply covers Channel messages |
 | `worker` | Executor Session event handling; appears after its first failure |
 | `github`, `feishu`, `history` | Source polling, events and history recovery |
 | `sync:<source id>` | Allowed-list synchronization |
+
+Aggregated health, project diagnostics and metrics redact credential-shaped strings, and never include `env.json` or secret fields. `GET projects/:id/state` and `GET state` keep the legacy `setup`/`load`/`masterId` fields for the legacy/default project or empty host state, alongside `projects` and the redacted `health` aggregate. `GET metrics/aggregate` returns `{ projects: { [projectId]: { projectId, status, loaded, snapshot, usage, quota, health, scheduler } }, global: { projectIds, counts, scheduler, quota, usage, series } }`; each snapshot/series entry carries a `projectId` label and the aggregate is a global sum before redaction.
 
 A refusal has a status and `error`, its English text:
 
@@ -235,9 +251,9 @@ From an allowed GitHub account, open an Issue or post a comment containing `@<ag
 ## Upgrade
 
 1. Wait until no Executor is in the middle of a turn.
-2. Back up `<stateDir>/orchestrator.sqlite`.
+2. Create a host backup (`POST ops/backup`, or back up `<stateDir>` while stopped). It includes the project registry, host configuration, entry bindings and each project's database/state; project-scoped backups under `projects/<id>/backups/` are not a substitute for a host backup.
 3. Run `git pull && pnpm install && pnpm build`.
-4. Run `scripts/dsh-superagent restart` and inspect its status.
+4. Run `scripts/dsh-superagent restart` and inspect its status and `GET ops` diagnostics; per-project checks are isolated so one project failure does not hide others.
 
 A restart ends running Assignments and starts replacements with recovery notes. Team text and overridden prompt parts are retained; parts without overrides follow the new defaults. Review parts marked **Default updated** after upgrading.
 

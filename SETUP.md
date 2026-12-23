@@ -71,9 +71,10 @@ Send one message, under 300 words: what will be installed, the accounts and CLIs
 
 ## 5. Verify and hand over
 
-`scripts/dsh-superagent status` exits 0 with no setup problem. If you run in the operator's own DSH profile, create the hourly check of the Hourly check section of `docs/006-deployment.md` with your schedule tool; otherwise give the operator its prompt to schedule there. Then send one message, under 300 words:
+`scripts/dsh-superagent status` exits 0 with no setup problem. Its JSON includes the host health, `projects` summaries keyed by project id, and any project errors under `errors` (`projects.<id>.<entry>`); legacy single-project state shapes remain readable. If you run in the operator's own DSH profile, create the hourly check of the Hourly check section of `docs/006-deployment.md` with your schedule tool; otherwise give the operator its prompt to schedule there. Then send one message, under 300 words:
 
-- The panel URL, and that the **Superagent** entry in the sidebar is where to look.
-- How to try it: from an account on the allowed list, comment `@<agent login> <request>` on an issue in the repository. A Ticket appears on the overview within about a minute.
+- The panel URL, and that the **Superagent** entry in the sidebar is where to look. The header project selector and **Projects** dialog create and switch projects; **Open project main Session** opens the visible project chat Session in that project's DSH Workspace. A project's chat is one entry alongside GitHub, Feishu, and manual intake, sharing the same project state.
+- Host and project operations: `GET ops` returns host diagnostics, backups, and per-project isolated checks; `POST ops/backup` creates a version 2 host backup under `<stateDir>/backups/` (registry, host config, entry bindings, and each project database/state), verified by `POST ops/backups/:id/verify` and restored isolated under `<stateDir>/restore/:id/` (`dryRun` creates no directory). Project-scoped backups live inside `<stateDir>/projects/<project id>/backups/` and do not collide with host backups. Aggregated health/metrics redact secrets and exclude `env.json`. The DSH entry uses the project's `operatorId` (default `local-operator`) with its `dsh` Source allowlist and audit event written on project bootstrap.
+- How to try it: from an account on the allowed list, comment `@<agent login> <request>` on an issue in the repository, or open the project main Session and ask there. A Ticket appears on the overview within about a minute.
 - Three rules for the operator, from the Responsibility section of `docs/000-philosophy.md`: start narrow, tune for less noise, own what the agent says.
 - Where to read more: the numbered documents in `docs/`, in order.

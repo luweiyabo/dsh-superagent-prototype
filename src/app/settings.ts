@@ -86,8 +86,8 @@ export interface SettingsHost {
   readonly settingsNotSaved?: (block: SettingsBlock) => void
   /** Optional host-level serialization wrapping one save's validate/check/persist/commit sequence. */
   readonly serializeSettingsSave?: <T>(work: () => Promise<T>) => Promise<T>
-  /** Optional notification after a settings block was persisted, used to commit bindings and refresh source ingress. */
-  readonly settingsSaved?: (block: SettingsBlock, before: SettingsValue, after: SettingsValue) => void
+  /** Optional notification after a settings block was persisted, used to commit bindings, refresh source ingress and project environment. */
+  readonly settingsSaved?: (block: SettingsBlock, before: SettingsValue, after: SettingsValue) => void | Promise<void>
   /** Optional security audit sink; omitted by hosts without an audit log. */
   readonly audit?: (event: Omit<AuditEvent, 'id' | 'at'>) => void
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
@@ -227,7 +227,7 @@ export class Settings {
           } catch { /* Audit logging is best effort and must not fail the saved setting. */ }
         }
       })
-      this.host.settingsSaved?.(block, old, savedSettings)
+      await this.host.settingsSaved?.(block, old, savedSettings)
       validated = false
       // Rewrite worker command shims immediately when `blockedCommands` changes.
       const blocked = settings.executor.blockedCommands

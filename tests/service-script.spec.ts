@@ -132,6 +132,41 @@ it('keeps only the newest logs it wrote for the profile', async () => {
   expect(logs.filter(name => name.startsWith('dsh-superagent-other-'))).toHaveLength(25)
   expect(logs).toContain('dsh-superagent-20260901-000000-1.log')
 }, 20_000)
+it('shows host and project health summaries for the multi-project state shape', async () => {
+  processes(service(sleeper()))
+  const hostState = {
+    health: {
+      runtime: { state: 'ready', detail: '' },
+      'projects.alpha.runtime': { state: 'ready', detail: '' },
+      'projects.alpha.worker': { state: 'error', detail: 'boom' },
+      'projects.beta.runtime': { state: 'ready', detail: '' },
+    },
+    setup: { problem: null, feishuProblem: null },
+    projects: [
+      { id: 'alpha', name: 'Alpha', status: 'active' },
+      { id: 'beta', name: 'Beta', status: 'active' },
+    ],
+  }
+  const url = await answering(hostState, true)
+  const checked = await run('status', '--url', url)
+  expect(checked.code).toBe(2)
+  const parsed = JSON.parse(checked.stdout) as {
+    health: Record<string, string>; errors: Record<string, string>
+    projects: Record<string, { status: string; state: string; health: Record<string, string>; errors: Record<string, string> }>
+  }
+  expect(parsed.health).toMatchObject({ runtime: 'ready', 'projects.beta.runtime': 'ready' })
+  expect(parsed.errors).toMatchObject({ 'projects.alpha.worker': 'boom' })
+  expect(parsed.projects).toMatchObject({
+    alpha: { status: 'active', state: 'error', health: { runtime: 'ready', worker: 'error' }, errors: { worker: 'boom' } },
+    beta: { status: 'active', state: 'ready', health: { runtime: 'ready' }, errors: {} },
+  })
+  server!.close()
+  const healthy = { health: { runtime: { state: 'ready' }, 'projects.alpha.runtime': { state: 'ready' } }, setup: {},
+    projects: [{ id: 'alpha', name: 'Alpha', status: 'active' }] }
+  const ok = await run('status', '--url', await answering(healthy, true))
+  expect(ok.code).toBe(0)
+  expect(JSON.parse(ok.stdout)).toMatchObject({ projects: { alpha: { state: 'ready', errors: {} } } })
+})
 it('reports a service whose Feishu bot setup could not check as running, and reads an answer with keys missing', async () => {
   processes(service(sleeper()))
   const feishu = { health: { runtime: { state: 'ready', detail: '' }, feishu: { state: 'paused', detail: '' } },

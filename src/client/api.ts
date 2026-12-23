@@ -104,9 +104,9 @@ export const DECISION_KINDS: Readonly<Record<DecisionFilter, string>> = { work: 
 
 /** Host-level routes are never prefixed by the selected project; project routes are scoped under `projects/:id/`. */
 const HOST_ROUTE_KEYS = new Set<string>([
-  'GET state', 'GET projects', 'POST projects', 'GET projects/:id', 'PATCH projects/:id', 'DELETE projects/:id',
-  'POST projects/:id/action', 'GET metrics/quota', 'PUT metrics/quota', 'GET ops', 'GET projects/:id/state',
-  'PUT projects/:id/metrics/quota',
+  'GET state', 'GET health', 'GET projects', 'POST projects', 'GET projects/:id', 'PATCH projects/:id', 'DELETE projects/:id',
+  'POST projects/:id/action', 'GET metrics/quota', 'PUT metrics/quota', 'GET metrics/aggregate', 'GET ops', 'GET ops/diagnostics',
+  'GET projects/:id/state', 'PUT projects/:id/metrics/quota',
 ])
 export type Call = {
   <K extends keyof HostApi>(route: K, ...request: {} extends HostApiRequest<K> ? [request?: HostApiRequest<K>]
