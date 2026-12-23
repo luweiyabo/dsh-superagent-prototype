@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { chmod, mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { lock } from 'proper-lockfile'
 import {
   MARKER, WORKER_COMMANDS, gitQuote, shellQuote, workerBin, workerGitConfig, writeOwnedFile, writtenBySuperagent,
 } from '../infra/environment.ts'
@@ -60,6 +61,8 @@ interface DispatchIndexFile {
 const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/
 const COMMAND_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/
 const INDEX_FILENAME = 'dispatch-index.json'
+const LOCK_FILENAME = '.project-env.lock'
+const RESERVED_SHIM_NAMES: ReadonlySet<string> = new Set(['dispatch.mjs'])
 
 function validateProjectId(id: string): void {
   if (typeof id !== 'string' || !PROJECT_ID_PATTERN.test(id)) throw new Error(`Invalid project id: ${String(id)}`)
@@ -78,6 +81,7 @@ function validateBlockedCommands(commands: readonly string[]): string[] {
     if (typeof command !== 'string' || !COMMAND_PATTERN.test(command)) {
       throw new Error(`Invalid blocked command: ${String(command)}`)
     }
+    if (RESERVED_SHIM_NAMES.has(command)) throw new Error(`Reserved blocked command: ${command}`)
     unique.add(command)
   }
   return [...unique]
@@ -227,6 +231,38 @@ async function writeTextAtomic(file: string, text: string, fileMode: number): Pr
     try { await unlink(temporary) } catch { /* Best effort cleanup. */ }
     throw error
   }
+}
+
+/** Pending mutation tail per canonical host state directory. */
+const hostStateQueues = new Map<string, Promise<void>>()
+
+function withHostStateQueue<T>(hostStateDir: string, task: () => Promise<T>): Promise<T> {
+  const previous = hostStateQueues.get(hostStateDir) ?? Promise.resolve()
+  const run = previous.then(task, task)
+  const tail = run.then(() => undefined, () => undefined)
+  hostStateQueues.set(hostStateDir, tail)
+  return run.finally(() => {
+    if (hostStateQueues.get(hostStateDir) === tail) hostStateQueues.delete(hostStateDir)
+  })
+}
+
+/** Serializes every host-state mutation within this process and across processes through a lock file beside the index. */
+async function withHostStateMutation<T>(hostStateDir: string, task: () => Promise<T>): Promise<T> {
+  return withHostStateQueue(hostStateDir, async () => {
+    await ensureDirectory(hostStateDir, 0o700, true)
+    const lockfilePath = join(hostStateDir, LOCK_FILENAME)
+    const release = await lock(join(hostStateDir, INDEX_FILENAME), {
+      realpath: false,
+      lockfilePath,
+      stale: 30_000,
+      retries: { retries: 100, factor: 1.2, minTimeout: 10, maxTimeout: 250 },
+    })
+    try {
+      return await task()
+    } finally {
+      await release()
+    }
+  })
 }
 
 function withTrailingSlash(path: string): string {
@@ -531,6 +567,10 @@ export class ProjectEnvironmentStore {
 
   /** Creates or updates one project's environment record, gitconfig fragment and canonical dispatch entry. */
   async write(input: ProjectEnvironmentInput): Promise<void> {
+    return withHostStateMutation(this.hostStateDir, () => this.writeUnlocked(input))
+  }
+
+  private async writeUnlocked(input: ProjectEnvironmentInput): Promise<void> {
     if (!input || typeof input !== 'object') throw new Error('Invalid project environment')
     validateProjectId(input.projectId)
     if (typeof input.executionRoot !== 'string' || !input.executionRoot.trim()) throw new Error('executionRoot is required')
@@ -609,6 +649,10 @@ export class ProjectEnvironmentStore {
 
   /** Removes a project's environment record, gitconfig fragment and dispatch entry, and refreshes an installed host dispatcher. */
   async remove(projectId: string): Promise<void> {
+    return withHostStateMutation(this.hostStateDir, () => this.removeUnlocked(projectId))
+  }
+
+  private async removeUnlocked(projectId: string): Promise<void> {
     validateProjectId(projectId)
     const host = this.hostStateDir
     const file = indexPath(host)
@@ -635,7 +679,7 @@ export class ProjectEnvironmentStore {
 
   private async refreshDispatcherIfInstalled(): Promise<void> {
     if (!existsSync(join(this.hostStateDir, 'worker-bin', 'dispatch.mjs'))) return
-    await writeHostDispatcher({ hostStateDir: this.hostStateDir })
+    await writeHostDispatcherUnlocked(this.hostStateDir)
   }
 }
 
@@ -646,6 +690,10 @@ export class ProjectEnvironmentStore {
 export async function writeHostDispatcher(options: { hostStateDir: string }): Promise<HostDispatcherPaths> {
   if (!options || typeof options.hostStateDir !== 'string' || !options.hostStateDir.trim()) throw new Error('hostStateDir is required')
   const hostStateDir = canonicalLoose(resolve(options.hostStateDir))
+  return withHostStateMutation(hostStateDir, () => writeHostDispatcherUnlocked(hostStateDir))
+}
+
+async function writeHostDispatcherUnlocked(hostStateDir: string): Promise<HostDispatcherPaths> {
   await ensureDirectory(hostStateDir, 0o700, true)
   const binDir = canonicalLoose(workerBin(hostStateDir))
   const gitConfigPath = canonicalLoose(workerGitConfig(hostStateDir))
@@ -679,7 +727,7 @@ export async function writeHostDispatcher(options: { hostStateDir: string }): Pr
   const blockedNames = new Set<string>()
   for (const { environment } of pairs) {
     for (const name of environment.blockedCommands) {
-      if (!WORKER_COMMANDS.includes(name) && COMMAND_PATTERN.test(name)) blockedNames.add(name)
+      if (!WORKER_COMMANDS.includes(name) && !RESERVED_SHIM_NAMES.has(name) && COMMAND_PATTERN.test(name)) blockedNames.add(name)
     }
   }
   for (const name of [...blockedNames].sort()) await writeShim(name, launcher(name))

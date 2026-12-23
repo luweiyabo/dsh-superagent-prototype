@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -297,5 +297,44 @@ describe('project environment dispatcher', () => {
     writeFileSync(join(paths.workerBinDir, 'foreign'), 'not ours\n')
     await expect(writeHostDispatcher({ hostStateDir: host })).rejects.toThrow('not written by dsh-superagent')
     rmSync(join(paths.workerBinDir, 'foreign'), { force: true })
+
+    await expect(store.write({
+      projectId: 'a', rootPath: rootA, executionRoot: execRootA,
+      blockedCommands: ['dispatch.mjs'],
+    })).rejects.toThrow('Reserved blocked command')
+  })
+
+  it('serializes concurrent writes so overlapping roots reject one and non-overlapping entries survive', async () => {
+    await Promise.all([
+      store.write({ projectId: 'a', rootPath: rootA, executionRoot: execRootA, githubCli: cliA, gitConfigPath: join(host, 'projects/a/gitconfig'), workerBinDir: join(host, 'worker-bin') }),
+      store.write({ projectId: 'b', rootPath: rootB, executionRoot: execRootB, githubCli: cliB, gitConfigPath: join(host, 'projects/b/gitconfig'), workerBinDir: join(host, 'worker-bin') }),
+    ])
+    expect(store.list().map(entry => entry.projectId).sort()).toEqual(['a', 'b'])
+    expect(store.resolveByCwd(rootA)?.projectId).toBe('a')
+    expect(store.resolveByCwd(rootB)?.projectId).toBe('b')
+
+    mkdirSync(join(host, 'contested'))
+    const results = await Promise.allSettled([
+      store.write({ projectId: 'x', rootPath: join(host, 'contested'), executionRoot: join(host, 'projects/x/work') }),
+      store.write({ projectId: 'y', rootPath: join(host, 'contested', 'nested'), executionRoot: join(host, 'projects/y/work') }),
+    ])
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
+    const rejected = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    expect(rejected).toHaveLength(1)
+    expect(String(rejected[0]!.reason)).toContain('overlap')
+    const ids = store.list().map(entry => entry.projectId)
+    expect(ids).toEqual(expect.arrayContaining(['a', 'b']))
+    expect(ids.filter(id => id === 'x' || id === 'y')).toHaveLength(1)
+  })
+
+  it('serializes concurrent writeHostDispatcher calls without foreign-file or temp-file races', async () => {
+    await writeAB()
+    const results = await Promise.all(Array.from({ length: 8 }, () => writeHostDispatcher({ hostStateDir: host })))
+    expect(results).toHaveLength(8)
+    expect(store.list().map(entry => entry.projectId).sort()).toEqual(['a', 'b'])
+    expect(mode(join(host, 'dispatch-index.json'))).toBe(0o600)
+    expect(runShim(results[0]!.workerBinDir, 'gh', ['api', 'user'], rootA, 'a')).toContain('A api user')
+    expect(readdirSync(results[0]!.workerBinDir).sort()).toEqual(['dispatch.mjs', 'gh', 'lark-cli', 'rm'])
+    expect(existsSync(join(host, '.project-env.lock'))).toBe(false)
   })
 })

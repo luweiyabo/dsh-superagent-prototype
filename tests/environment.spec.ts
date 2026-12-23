@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment, writeOwnedFile }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -68,6 +68,13 @@ describe('worker shims', () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), [])
     expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'lark-cli'])
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by dsh-superagent')
+  })
+  it('writes owned files concurrently without sharing temporary paths', async () => {
+    const file = join(dir, 'owned');
+    await writeOwnedFile(file, `${'# Written by dsh-superagent on every start; edits are lost.'}\nfirst\n`)
+    await Promise.all(Array.from({ length: 12 }, (_, index) => writeOwnedFile(file, `${readFileSync(file, 'utf8').split('\n')[0]}\nround ${index}\n`)))
+    expect(readFileSync(file, 'utf8')).toMatch(/^# Written by dsh-superagent on every start; edits are lost\.\nround \d+\n$/)
+    expect(readdirSync(dir).filter(name => name.includes('.tmp'))).toEqual([])
   })
 })
 

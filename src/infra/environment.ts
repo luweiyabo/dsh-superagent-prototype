@@ -3,6 +3,7 @@
  * Variables read by workers avoid `KEY|PASSWORD|SECRET|TOKEN` in their names because DSH strips credential-shaped variables from child environments.
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
+import { randomUUID } from 'node:crypto'
 import { chmod, lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
@@ -76,7 +77,7 @@ export async function writeOwnedFile(file: string, text: string, fileMode = 0o64
   let foreign = false
   try { foreign = !await writtenBySuperagent(file) } catch { /* The file does not exist yet. */ }
   if (foreign) throw new SetupError('foreignFile', { file })
-  const temporary = `${file}.${process.pid}.tmp`
+  const temporary = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
   await writeFile(temporary, text, { mode: fileMode })
   try { await chmod(temporary, fileMode) } catch { /* Best effort on filesystems without POSIX modes. */ }
   await rename(temporary, file)
