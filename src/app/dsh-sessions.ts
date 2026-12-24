@@ -1,7 +1,7 @@
 /** DSH project chat Sessions: visible primary, entry Sessions, lease-fenced fallback brain, handoff, and message/turn mapping. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import { freezeMessage, MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { randomUUID } from 'node:crypto'
@@ -73,6 +73,32 @@ interface WorkspaceRegistryLike {
   readonly archivedSessionIds?: readonly string[]
 }
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    /** Internal opener that asks the host to append an outbox reply as a synthetic turn without calling a model. */
+    'dsh-superagent-outbox': { kind: 'dsh-superagent-outbox'; replyId: string; text: string }
+  }
+}
+
+interface OutboxMarker {
+  readonly replyId: string
+  readonly text: string
+}
+
+interface PendingOutboxTurn {
+  readonly replyId: string
+  readonly resolve: () => void
+  readonly reject: (error: unknown) => void
+}
+
+function outboxMarker(message: UserMessage): OutboxMarker | undefined {
+  const source = message.source as { kind?: unknown; replyId?: unknown; text?: unknown }
+  return source?.kind === 'dsh-superagent-outbox'
+    && typeof source.replyId === 'string' && typeof source.text === 'string'
+    ? { replyId: source.replyId, text: source.text }
+    : undefined
+}
+
 const clone = <T>(value: T): T => structuredClone(value)
 const now = (): string => new Date().toISOString()
 
@@ -91,6 +117,8 @@ export class ProjectSessionManager {
   private readonly pendingBrain = new Set<string>()
   private readonly bound = new Map<string, { projectId: string; role: SessionRole }>()
   private readonly pendingRecords = new Map<string, Promise<void>>()
+  private readonly pendingOutboxReplies = new Map<string, PendingOutboxTurn>()
+  private readonly outboxTurns = new Map<string, Promise<void>>()
   private readonly disposers: (() => void)[] = []
 
   constructor(options: { context: Context; host: HostRuntime }) {
@@ -100,6 +128,8 @@ export class ProjectSessionManager {
     if (typeof disposeEvent === 'function') this.disposers.push(disposeEvent)
     const disposeClaimed = this.ctx.on('agent/inbox/claimed', payload => this.onInboxClaimed(payload))
     if (typeof disposeClaimed === 'function') this.disposers.push(disposeClaimed)
+    const disposePreStep = this.ctx.on('agent/pre-step', (payload, next) => this.handlePreStep(payload, next), { prepend: true })
+    if (typeof disposePreStep === 'function') this.disposers.push(disposePreStep)
     const eventHost = this.ctx as unknown as { on?: (name: string, listener: (payload: { sessionId?: unknown }) => void) => (() => void) | void }
     const disposeUnarchive = eventHost.on?.('workspace/session-unarchiving', payload => {
       const projectId = this.projectForSession(String(payload?.sessionId ?? ''))
@@ -947,8 +977,9 @@ export class ProjectSessionManager {
   }
 
   /**
-   * Delivers an outbound message to a DSH chat Session idempotently as an appended assistant message, without waking its
-   * model or opening a turn. Archived targets hold, missing targets are gone.
+   * Delivers an outbound message to a DSH chat Session idempotently as its own synthetic turn with one assistant Step,
+   * without calling the model. DSH keys visible assistant rows by turn and step, so reusing the last turn's Step would
+   * make each reply overwrite the previous one. Archived targets hold, missing targets are gone.
    */
   async deliverToSession(sessionId: string, message: OutboundMessage): Promise<ChannelSendResult> {
     if (!sessionId) throw new Error('DSH channel message requires a sessionId address')
@@ -969,19 +1000,7 @@ export class ProjectSessionManager {
     const replyId = `dsh-superagent:${message.id}`
     try {
       if (await this.hasAssistantReply(agent, replyId)) return 'sent'
-      const state = this.readMessages(cell, sessionId)
-      const turn = state.currentTurn ?? 0
-      const step = state.currentStep ?? 0
-      await agent.session.append('assistant/message', {
-        turn, step,
-        message: {
-          id: replyId,
-          role: 'assistant',
-          content: [{ type: 'text', text: message.text }],
-          source: { kind: 'model', provider: 'dsh-superagent', model: 'superagent' },
-        } as never,
-        stream: [{ type: 'text-chunks', time0: Date.now(), index: 0, dt: [], texts: [message.text] }],
-      } as never, { surfaceOp: 'append' })
+      await this.deliverOutboxReply(agent, replyId, message.text)
       await this.ctx.sessionPersistence.flush()
       return 'sent'
     } catch (error) {
@@ -989,5 +1008,95 @@ export class ProjectSessionManager {
       if (await this.agentExists(sessionId)) throw error
       return 'gone'
     }
+  }
+
+  /** Queues one synthetic reply turn per Session so two outbox replies never open competing turns. */
+  private deliverOutboxReply(agent: Agent, replyId: string, text: string): Promise<void> {
+    const sessionId = String(agent.id)
+    const previous = this.outboxTurns.get(sessionId) ?? Promise.resolve()
+    const next = previous.catch(() => undefined).then(() => this.startOutboxTurn(agent, replyId, text))
+    const tail = next.then(() => undefined, () => undefined)
+    this.outboxTurns.set(sessionId, tail)
+    void tail.finally(() => { if (this.outboxTurns.get(sessionId) === tail) this.outboxTurns.delete(sessionId) })
+    return next
+  }
+
+  /** Wakes a Session with a hidden marker whose pre-step becomes the outbox reply's own turn, without a model call. */
+  private async startOutboxTurn(agent: Agent, replyId: string, text: string): Promise<void> {
+    if (await this.hasAssistantReply(agent, replyId)) return
+    const sessionId = String(agent.id)
+    if (this.archived(sessionId)) throw new Error(`DSH Session ${sessionId} is archived`)
+    const marker = freezeMessage({
+      id: MessageId(`dsh-superagent-outbox:${replyId}`),
+      role: 'user',
+      content: [{ type: 'text', text: '' }],
+      source: { kind: 'dsh-superagent-outbox', replyId, text },
+    }) as UserMessage
+    const deferred = Promise.withResolvers<void>()
+    const pending: PendingOutboxTurn = { replyId, resolve: deferred.resolve, reject: deferred.reject }
+    this.pendingOutboxReplies.set(sessionId, pending)
+    try {
+      agent.followup(marker)
+      const outcome = await Promise.race([
+        deferred.promise.then(() => 'delivered' as const),
+        agent.whenIdle().then(() => 'idle' as const),
+      ])
+      if (outcome === 'idle' && !(await this.hasAssistantReply(agent, replyId))) {
+        throw new Error(`DSH Session ${sessionId} dropped the outbox reply before it was delivered`)
+      }
+    } finally {
+      if (this.pendingOutboxReplies.get(sessionId) === pending) this.pendingOutboxReplies.delete(sessionId)
+    }
+  }
+
+  /** Appends one outbox reply into the marker turn opened by the agent loop, keeping the log's turn/step relationships valid. */
+  private async handlePreStep(
+    payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number },
+    next: () => Promise<PreStepDecision>,
+  ): Promise<PreStepDecision> {
+    const markerMessage = payload.messages.find(message => outboxMarker(message) !== undefined)
+    if (!markerMessage) return next()
+    const marker = outboxMarker(markerMessage)!
+    const { agent, turn, step } = payload
+    const sessionId = String(agent.id)
+    const others = payload.messages.filter(message => message !== markerMessage)
+    if (others.length > 0) {
+      // The agent claims queued next-step context with the marker; return it to that queue once the turn is idle.
+      void agent.whenIdle().then(() => {
+        if (this.ctx.agents.get(agent.id) !== agent) return
+        for (const message of others) agent.inject(message)
+      }).catch(error => { this.ctx.logger.warn('dsh-superagent could not requeue context after an outbox reply: %s', String(error)) })
+    }
+    const pending = this.pendingOutboxReplies.get(sessionId)
+    const matched = pending?.replyId === marker.replyId ? pending : undefined
+    if (this.archived(sessionId)) {
+      matched?.reject(new Error(`DSH Session ${sessionId} is archived`))
+      return { kind: 'reject' }
+    }
+    try {
+      if (!(await this.hasAssistantReply(agent, marker.replyId))) {
+        agent.session.append('step/start', { turn, step })
+        try { this.appendAssistantReply(agent, marker.replyId, marker.text, turn, step) }
+        finally { agent.session.append('step/end', { turn, step }) }
+      }
+      matched?.resolve()
+    } catch (error) {
+      matched?.reject(error)
+    }
+    // Rejecting the step keeps every outer pre-step listener from turning this synthetic turn into a model call.
+    return { kind: 'reject' }
+  }
+
+  private appendAssistantReply(agent: Agent, replyId: string, text: string, turn: number, step: number): void {
+    agent.session.append('assistant/message', {
+      turn, step,
+      message: {
+        id: replyId,
+        role: 'assistant',
+        content: [{ type: 'text', text }],
+        source: { kind: 'model', provider: 'dsh-superagent', model: 'superagent' },
+      } as never,
+      stream: [{ type: 'text-chunks', time0: Date.now(), index: 0, dt: [], texts: [text] }],
+    } as never, { surfaceOp: 'append' })
   }
 }

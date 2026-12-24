@@ -498,7 +498,40 @@ export async function startHostRuntime(options: {
       }
       steps.set(sessionId, () => { take(false) })
       claims.set(sessionId, () => { take(false, true) })
+      // An outbox reply opens a real turn through the agent loop's pre-step hook, without calling a model.
+      const pendingOutboxMarkers: UserMessage[] = []
+      const runOutboxMarker = (message: UserMessage): void => {
+        const agent = agents.get(sessionId)!
+        agent.status = 'running'
+        ctx.emit('agent/status', { agent, status: 'running' } as never)
+        void (async () => {
+          const markerTurn = (turnCounters.get(sessionId) ?? 0) + 1
+          turnCounters.set(sessionId, markerTurn)
+          session.append('turn/start', { turn: markerTurn })
+          let reason: { kind: string } = { kind: 'completed' }
+          try {
+            const decision = await ctx.waterfall('agent/pre-step', {
+              agent, messages: [message], turn: markerTurn, step: 1, signal: new AbortController().signal,
+              modelSelection: { provider: 'host', model: 'default' },
+            } as never, async () => ({ kind: 'enter', messages: [message] }) as never) as { kind: string; messages?: unknown[] }
+            if (decision.kind === 'reject') reason = { kind: 'blocked' }
+            else if (decision.messages && decision.messages.length > 0) {
+              for (const entry of decision.messages) ctx.emit('session/event', session as never, { type: 'user/message', data: entry } as never)
+            }
+          } finally {
+            session.append('turn/end', { turn: markerTurn, reason })
+            agent.status = 'idle'
+            ctx.emit('agent/status', { agent, status: 'idle' } as never)
+          }
+        })()
+      }
       const deliver = (mode: 'queue' | 'steer') => vi.fn((message: UserMessage) => {
+        if ((message.source as { kind?: unknown } | undefined)?.kind === 'dsh-superagent-outbox') {
+          const agent = agents.get(sessionId)!
+          if (agent.status !== 'idle') pendingOutboxMarkers.push(message)
+          else runOutboxMarker(message)
+          return
+        }
         inbox[mode === 'queue' ? 'nextTurn' : 'nextStep'].push(message)
         deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
         const agent = agents.get(sessionId)!
@@ -511,7 +544,7 @@ export async function startHostRuntime(options: {
       let status = 'idle'
       const idle: (() => void)[] = []
       const cancel = vi.fn((_cause: unknown, options?: { keepInbox?: boolean }) => {
-        if (!options?.keepInbox) { inbox.nextTurn.length = 0; inbox.nextStep.length = 0 }
+        if (!options?.keepInbox) { inbox.nextTurn.length = 0; inbox.nextStep.length = 0; pendingOutboxMarkers.length = 0 }
         if (status === 'idle') return
         queueMicrotask(() => {
           const agent = agents.get(sessionId)!
@@ -523,7 +556,14 @@ export async function startHostRuntime(options: {
       agents.set(sessionId, {
         id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), inject: vi.fn(),
         model: { current: () => undefined, select: vi.fn() }, session, cancel,
-        get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
+        get status() { return status },
+        set status(next: string) {
+          status = next
+          if (next !== 'idle') return
+          for (const wake of idle.splice(0)) wake()
+          const marker = pendingOutboxMarkers.shift()
+          if (marker) runOutboxMarker(marker)
+        },
         whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolveIdle => { idle.push(resolveIdle) }),
       } as never)
       await announceAgent(sessionId, 'startup')

@@ -33,10 +33,15 @@ afterEach(async () => {
   try { await h?.stop() } finally { h = undefined; vi.restoreAllMocks() }
 })
 
+/** Events appended to a Session log, in order. */
+function appendedEvents(host: HostRuntimeHost, sessionId: string) {
+  const session = (host.agents.get(sessionId) as unknown as { session?: { appended?: { type: string; data: unknown }[] } } | undefined)?.session
+  return session?.appended ?? []
+}
+
 /** Assistant messages appended to a Session log, in order. */
 function appendedMessages(host: HostRuntimeHost, sessionId: string) {
-  const session = (host.agents.get(sessionId) as unknown as { session?: { appended?: { type: string; data: unknown }[] } } | undefined)?.session
-  return (session?.appended ?? []).filter(event => event.type === 'assistant/message')
+  return appendedEvents(host, sessionId).filter(event => event.type === 'assistant/message')
     .map(event => (event.data as { message: { id: string; role: string; content: { type: string; text?: string }[] } }).message)
 }
 
@@ -126,6 +131,45 @@ describe('DSH project chat entry', () => {
     const messages = appendedMessages(host, primary.sessionId)
     expect(messages.some(message => JSON.stringify(message.content).includes('收到，开始处理。'))).toBe(true)
     expect(messages.some(message => JSON.stringify(message.content).includes('未能完成此任务：The prepare command failed: fatal: no such clone'))).toBe(true)
+  })
+
+  it('shows each outbox reply as its own assistant Step so a later reply does not overwrite an earlier one', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'Replies', rootPath: host.dir('replies') })
+    const cell = await host.host.ensureCell(project.id)
+    const primary = await host.host.ensurePrimarySession(project.id)
+    await host.userMessage(primary.sessionId, 'm1', '请修复这个问题')
+    const channel = { source: 'dsh' as const, thread: `dsh:${primary.sessionId}`, address: { sessionId: primary.sessionId } }
+    cell.outbox.send({ id: 'ack', channel, text: '收到，开始处理。', kind: 'reply' })
+    cell.outbox.send({ id: 'done', channel, text: '已修复。', kind: 'reply' })
+    await cell.outbox.sent()
+    expect(cell.outbox.status('ack')).toBe('sent')
+    expect(cell.outbox.status('done')).toBe('sent')
+    const events = appendedEvents(host, primary.sessionId)
+    const replies = events.filter(event => event.type === 'assistant/message')
+    expect(replies.map(event => (event.data as { message: { content: { text?: string }[] } }).message.content[0]?.text))
+      .toEqual(['收到，开始处理。', '已修复。'])
+    const coordinates = replies.map(event => {
+      const data = event.data as { turn: number; step: number }
+      return `${data.turn}:${data.step}`
+    })
+    expect(new Set(coordinates).size).toBe(coordinates.length)
+    for (const [index, reply] of replies.entries()) {
+      const { turn, step } = reply.data as { turn: number; step: number }
+      const offset = events.indexOf(reply)
+      expect(offset).toBeGreaterThan(-1)
+      expect(events.slice(0, offset).some(event => event.type === 'turn/start' && (event.data as { turn?: number }).turn === turn)).toBe(true)
+      expect(events.slice(0, offset).some(event => event.type === 'step/start'
+        && (event.data as { turn?: number; step?: number }).turn === turn
+        && (event.data as { step?: number }).step === step)).toBe(true)
+      const end = events.findIndex((event, at) => at > offset && event.type === 'turn/end' && (event.data as { turn?: number }).turn === turn)
+      expect(end).toBeGreaterThan(offset)
+      if (index > 0) {
+        const previous = replies[index - 1]!.data as { turn: number }
+        expect(turn).toBeGreaterThan(previous.turn)
+      }
+    }
   })
 
   it('reopening the visible chat Session keeps the hidden brain lease and does not archive it', async () => {
