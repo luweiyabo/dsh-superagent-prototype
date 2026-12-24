@@ -119,7 +119,7 @@ Sources poll subscribed Threads while a live Ticket subscribes, and for two week
 
 ### Executor blocked or failed
 
-When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input.
+When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input. When a failed Ticket has no structured question to ask and its origin was a person on a channel, the host posts a short failure notice with the reason to that conversation so the person knows it could not continue and can retry from the panel.
 
 A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again.
 

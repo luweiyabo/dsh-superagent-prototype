@@ -36,7 +36,7 @@ import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
-import { eventNotice, followupNotice } from './notices.ts'
+import { eventNotice, failureNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
@@ -474,6 +474,12 @@ export class Runtime implements SourceHost {
           if (ended && setup.configured()) {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
             for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
+          }
+          if (event.type === 'ticket.failed') {
+            const ticket = store.tickets.get(event.data.ticketId)
+            const trigger = ticket ? store.triggers.get(ticket.origin.triggerId) : undefined
+            const notice = ticket ? failureNotice(ticket, trigger, event.data.assignmentId, event.data.summary) : undefined
+            if (notice) outbox.send(notice)
           }
           if (event.type === 'ticket.ended') runtime.scheduleWorkerArchive(event.data.ticketId)
         } })

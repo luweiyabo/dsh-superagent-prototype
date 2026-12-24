@@ -1092,8 +1092,29 @@ it('runs the prepare command once for a new ticket, under the execution root wit
   prepare('exit 3')
   const failed = await acceptedTicket(feishu('9', '@bot 修一下标题'))
   await runtime.idle()
-  expect(runtime.store.tickets.get(failed.ticket.id)!.assignments.at(-1)).toMatchObject({ report: expect.objectContaining({ state: 'failed', summary: expect.stringContaining('The prepare command failed: fatal: no such clone') }) })
-  expect(waitsForPerson(runtime.store.tickets.get(failed.ticket.id)!)).toBe(true)
+  const failedTicket = runtime.store.tickets.get(failed.ticket.id)!
+  expect(failedTicket.assignments.at(-1)).toMatchObject({ report: expect.objectContaining({ state: 'failed', summary: expect.stringContaining('The prepare command failed: fatal: no such clone') }) })
+  expect(waitsForPerson(failedTicket)).toBe(true)
+  // The originating conversation hears why the ticket could not continue, within the IM word limit.
+  const failureId = key('failure-reply', failed.ticket.id, failedTicket.assignments.at(-1)!.id)
+  expect(runtime.store.receipts.get(failureId)).toMatchObject({ kind: 'notice', purpose: 'attention', ticketId: failed.ticket.id,
+    channel: failed.trigger.channel, text: expect.stringContaining('未能完成此任务：The prepare command failed: fatal: no such clone') })
+  expect(runtime.outbox.status(failureId)).toBe('sent')
+})
+
+it('notifies the originating conversation when a worker reports failed without a structured question', async () => {
+  const { trigger, ticket, sessionId } = await acceptedTicket()
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'The build broke.' })
+  const assignment = runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!
+  const noticeId = key('failure-reply', ticket.id, assignment.id)
+  expect(runtime.store.receipts.get(noticeId)).toMatchObject({ channel: trigger.channel, kind: 'notice', purpose: 'attention',
+    ticketId: ticket.id, text: '未能完成此任务：The build broke.' })
+  expect(runtime.outbox.status(noticeId)).toBe('sent')
+
+  const asked = await acceptedTicket(feishu('22', '@bot 另一个问题', { root_id: undefined }))
+  await runTool(asked.sessionId, 'orchestrator_report', { state: 'failed', summary: 'Need credentials', human_action: 'Which token?' })
+  const askedAssignment = runtime.store.tickets.get(asked.ticket.id)!.assignments.at(-1)!
+  expect(runtime.store.receipts.get(key('failure-reply', asked.ticket.id, askedAssignment.id))).toBeUndefined()
 })
 
 it('counts a ticket whose directory the host prepared before prepare commands existed as prepared', async () => {

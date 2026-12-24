@@ -1,6 +1,7 @@
 /** Formats background notices and steering relays delivered to the main Session via the effect queue. */
 import { randomUUID } from 'node:crypto'
-import { followupOwners, key, liveTicket, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
+import { followupOwners, key, liveTicket, type DomainEvent, type OutboundMessage, type Ticket, type Trigger, type WorkerReport } from '../core/index.ts'
+import { IM_WORDS, wordCount } from '../infra/text.ts'
 import { triggerMessage } from '../executor/dsh.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
@@ -72,6 +73,33 @@ export const threadFollowedNotice = (ticketId: string, thread: string, reason: s
   receiptNotice({ thread_followed: { ticket_id: ticketId, thread, reason },
     note: 'For context only: its messages reach this ticket and grant nothing.' },
     `Ticket ${ticketId} follows thread ${thread} for context: ${reason}`)
+
+/** Fits `text` within the IM word limit, ending a longer string with an ellipsis. */
+function fitWords(text: string, max: number): string {
+  if (wordCount(text) <= max) return text
+  let low = 0, high = text.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (wordCount(`${text.slice(0, mid).trimEnd()}…`) <= max) low = mid
+    else high = mid - 1
+  }
+  return `${text.slice(0, low).trimEnd()}…`
+}
+
+/**
+ * Builds a short failure notice for the conversation that started a failed ticket, so a person who asked in a chat sees
+ * why the work could not continue instead of only the panel. Returns undefined for tickets that have a structured question
+ * (its attention reply carries the news), non-human or channel-less origins, and tickets that already have attention.
+ */
+export function failureNotice(ticket: Ticket, trigger: Trigger | undefined, assignmentId: string, summary: string): OutboundMessage | undefined {
+  if (!trigger?.human || ticket.attention) return undefined
+  const channel = trigger.channel ?? ticket.channels[0]
+  if (!channel) return undefined
+  const chinese = /\p{Script=Han}/u.test(trigger.text) && !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(trigger.text)
+  const detail = summary.trim().replace(/^Error:\s*/i, '').replace(/\s+/g, ' ') || 'Unknown failure'
+  const text = fitWords(`${chinese ? '未能完成此任务：' : 'Could not complete this task: '}${detail}`, IM_WORDS)
+  return { id: key('failure-reply', ticket.id, assignmentId), channel, text, kind: 'notice', purpose: 'attention', ticketId: ticket.id }
+}
 
 /** Steering relay payload for the main Session: `id` is the request ID that makes delivery idempotent, and `text` is the message body. */
 export interface Relay { id: string; text: string }

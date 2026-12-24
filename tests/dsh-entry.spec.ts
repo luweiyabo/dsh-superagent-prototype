@@ -92,6 +92,42 @@ describe('DSH project chat entry', () => {
     expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === primary.sessionId)).toBe(false)
   })
 
+  it('sends a failure notice to the originating chat Session when a ticket cannot prepare', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const original = host.subprocess.spawn.getMockImplementation()!
+    host.subprocess.spawn.mockImplementation((spec: { argv: readonly string[] }) => {
+      if (spec.argv[0] === 'sh' && String(spec.argv.at(-1)).includes('exit 3')) {
+        const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
+        return { done: Promise.resolve({ exitCode: 3, signal: null }),
+          collected: { stdout: reader(''), stderr: reader('fatal: no such clone') } }
+      }
+      return original(spec)
+    })
+    const project = host.registry.create({ name: 'Prepare Failure', rootPath: host.dir('prepare-failure') })
+    const cell = await host.host.ensureCell(project.id)
+    const settings = cell.store.settings()
+    cell.store.saveSettings({ ...settings, executor: { ...settings.executor, prepare: 'exit 3' } })
+    const primary = await host.host.ensurePrimarySession(project.id)
+    await host.userMessage(primary.sessionId, 'm1', '请修复这个问题')
+    const request = await host.runTool(primary.sessionId, 'orchestrator_request', {}) as { trigger_id: string }
+    await cell.idle()
+    const brain = cell.masterId
+    expect(brain).not.toBe(primary.sessionId)
+    const routed = await host.runTool(brain, 'orchestrator_route', {
+      decisions: [{ kind: 'accept', trigger_id: request.trigger_id, title: 'Fix prepare failure', worktree_name: 'fix-prepare', acknowledgement: '收到，开始处理。' }],
+    }) as { results: { ticket?: { ticket_id: string } }[] }
+    await cell.idle()
+    const ticketId = routed.results[0]?.ticket?.ticket_id
+    expect(ticketId).toBeTruthy()
+    expect(cell.store.tickets.get(ticketId!)!.assignments.at(-1)).toMatchObject({
+      report: expect.objectContaining({ state: 'failed', summary: expect.stringContaining('The prepare command failed: fatal: no such clone') }),
+    })
+    const messages = appendedMessages(host, primary.sessionId)
+    expect(messages.some(message => JSON.stringify(message.content).includes('收到，开始处理。'))).toBe(true)
+    expect(messages.some(message => JSON.stringify(message.content).includes('未能完成此任务：The prepare command failed: fatal: no such clone'))).toBe(true)
+  })
+
   it('reopening the visible chat Session keeps the hidden brain lease and does not archive it', async () => {
     h = await startHostRuntime()
     const host = h
