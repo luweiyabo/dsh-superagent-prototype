@@ -22,6 +22,7 @@ import { installHostEnvironment, type ProjectCapabilities } from './project-setu
 import { ProjectSessionManager } from './dsh-sessions.ts'
 import { Runtime, type ProjectCellOptions } from './runtime.ts'
 import { redactSecrets, redactValue, SecurityService } from './security.ts'
+import { repairLegacyDshSessions } from './session-repair.ts'
 import { Store } from './store.ts'
 import { WorkerScheduler } from './worker-scheduler.ts'
 import type { Health, SourceHost, SourceContext, SourceHostIngressProject } from '../sources/host.ts'
@@ -153,6 +154,9 @@ export class HostRuntime extends Service implements SourceHost {
 
   private async initialize(): Promise<void> {
     const stateDir = resolve(this.machine.stateDir)
+    // Older builds appended DSH chat replies outside a turn/step; repair those stored logs before DSH UI or resume reads them.
+    await repairLegacyDshSessions(this.ctx, join(stateDir, 'backups'))
+      .catch(error => { this.ctx.logger.warn('dsh-superagent legacy DSH session repair failed: %s', String(error)) })
     // Migration must finish before the registry is constructed; a failure rejects ready instead of starting empty.
     await migrateLegacyProjects({ stateDir })
     this.registryStore = new ProjectRegistry({ stateDir, onChange: () => { this.registryChanged() } })
