@@ -230,7 +230,13 @@ export async function startRuntime(seed?: (store: Store) => void) {
         turn++
         take(true)
       })
-      const session = { id: sessionId, snapshotEvents: () => [], readEvents: async () => [], requestHeader: () => undefined, append: vi.fn() }
+      const appended: { type: string; seq: number; time: number; data: unknown; surfaceOp?: string }[] = []
+      const session = { id: sessionId, appended, snapshotEvents: () => appended, readEvents: async () => appended, requestHeader: () => undefined,
+        append: vi.fn((type: string, data: unknown, opts?: { surfaceOp?: string }) => {
+          const event = { type, seq: appended.length, time: Date.now(), data, ...(opts ?? {}) }
+          appended.push(event)
+          return event
+        }) }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
@@ -465,6 +471,7 @@ export async function startHostRuntime(options: {
         }) }
       const taken = new Set<string>()
       let turn = 0
+      const appended: { type: string; seq: number; time: number; data: unknown; surfaceOp?: string }[] = []
       const session = {
         id: sessionId,
         header: {
@@ -472,7 +479,13 @@ export async function startHostRuntime(options: {
           ...(request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {}),
           ...(request.workspaceId !== undefined ? { workspaceId: request.workspaceId } : {}),
         },
-        snapshotEvents: () => [], readEvents: async () => [], requestHeader: () => undefined, append: vi.fn(),
+        appended,
+        snapshotEvents: () => appended, readEvents: async () => appended, requestHeader: () => undefined,
+        append: vi.fn((type: string, data: unknown, opts?: { surfaceOp?: string }) => {
+          const event = { type, seq: appended.length, time: Date.now(), data, ...(opts ?? {}) }
+          appended.push(event)
+          return event
+        }),
       }
       const take = (starts: boolean, cut = false) => {
         const agent = agents.get(sessionId)!

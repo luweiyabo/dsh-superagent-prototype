@@ -129,6 +129,17 @@ describe('HostRuntime project cells', () => {
     expect(existsSync(join(h.directory, 'backups'))).toBe(false)
   })
 
+  it('reports the DSH project chat source as ready once a project cell is loaded', async () => {
+    h = await startHostRuntime()
+    const project = h.registry.create({ name: 'DSH Ready', rootPath: h.dir('dsh-ready') })
+    const cell = await h.host.ensureCell(project.id)
+    expect(cell.health.dsh).toMatchObject({ state: 'ready' })
+    const response = await h.api('GET', `projects/${project.id}/sources`)
+    expect(response.status).toBe(200)
+    const sources = response.body as unknown as { id: string; state: string }[]
+    expect(sources.find(source => source.id === 'dsh')).toMatchObject({ state: 'ready' })
+  })
+
   it('records a blocking project setup problem without crashing the host or blocking local flows', async () => {
     h = await startHostRuntime()
     const project = h.registry.create({ name: 'Broken GitHub', rootPath: h.dir('broken') })
@@ -593,7 +604,7 @@ describe('HostRuntime project cells', () => {
     expect(h.host.scheduler.active(b.id)).toBe(0)
   })
 
-  it('reloads and adopts the primary Session after its cell unloads', async () => {
+  it('reloads and adopts the primary chat Session after its cell unloads', async () => {
     h = await startHostRuntime()
     const project = h.registry.create({ name: 'Primary Reload', rootPath: h.dir('primary-reload') })
     const cell = await h.host.ensureCell(project.id)
@@ -602,21 +613,22 @@ describe('HostRuntime project cells', () => {
     const masterId = primary.sessionId
     idleAgent(h, masterId)
     expect(cell.hasActiveWork()).toBe(false)
-    expect(h.tools.get(masterId)?.has('orchestrator_route')).toBe(true)
+    expect(h.tools.get(masterId)?.has('orchestrator_request')).toBe(true)
+    expect(h.tools.get(masterId)?.has('orchestrator_route')).not.toBe(true)
     await h.host.unloadCell(project.id)
     expect(h.host.cell(project.id)).toBeUndefined()
-    expect(h.tools.get(masterId)?.has('orchestrator_route')).not.toBe(true)
+    expect(h.tools.get(masterId)?.has('orchestrator_request')).not.toBe(true)
 
     await h.emitAgentCreated(masterId)
     await vi.waitFor(() => expect(h!.host.cell(project.id)).toBeDefined())
-    await vi.waitFor(() => expect(h!.tools.get(masterId)?.has('orchestrator_route')).toBe(true))
+    await vi.waitFor(() => expect(h!.tools.get(masterId)?.has('orchestrator_request')).toBe(true))
     expect(h.host.cell(project.id)!.sessions.sessionRole(masterId)).toBe('primary')
 
     idleAgent(h, masterId)
     await h.host.unloadCell(project.id)
     h.emitSessionCreated(masterId)
     await vi.waitFor(() => expect(h!.host.cell(project.id)).toBeDefined())
-    await vi.waitFor(() => expect(h!.tools.get(masterId)?.has('orchestrator_route')).toBe(true))
+    await vi.waitFor(() => expect(h!.tools.get(masterId)?.has('orchestrator_request')).toBe(true))
   })
 
   it('waits on the scheduler for a direct worker turn without a reservation and releases it when idle', async () => {
@@ -653,18 +665,19 @@ describe('HostRuntime project cells', () => {
 
   it('refuses unloadCell while active work remains and unloads once idle', async () => {
     h = await startHostRuntime()
-    // Active master turn.
+    // Active hidden-brain turn.
     const p1 = h.registry.create({ name: 'Guard Turn', rootPath: h.dir('guard-turn') })
     const c1 = await h.host.ensureCell(p1.id)
     await h.host.ensurePrimarySession(p1.id)
+    const brain = await h.host.ensureFallback(p1.id)
     await c1.idle()
-    idleAgent(h, c1.masterId)
+    idleAgent(h, brain)
     expect(c1.hasActiveWork()).toBe(false)
-    h.agents.get(c1.masterId)!.status = 'running'
+    h.agents.get(brain)!.status = 'running'
     expect(c1.hasActiveWork()).toBe(true)
     await expect(h.host.unloadCell(p1.id)).rejects.toThrow(/active work remains/i)
     expect(h.host.cell(p1.id)).toBe(c1)
-    idleAgent(h, c1.masterId)
+    idleAgent(h, brain)
     await c1.idle()
     await h.host.unloadCell(p1.id)
     expect(h.host.cell(p1.id)).toBeUndefined()

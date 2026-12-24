@@ -33,15 +33,24 @@ afterEach(async () => {
   try { await h?.stop() } finally { h = undefined; vi.restoreAllMocks() }
 })
 
+/** Assistant messages appended to a Session log, in order. */
+function appendedMessages(host: HostRuntimeHost, sessionId: string) {
+  const session = (host.agents.get(sessionId) as unknown as { session?: { appended?: { type: string; data: unknown }[] } } | undefined)?.session
+  return (session?.appended ?? []).filter(event => event.type === 'assistant/message')
+    .map(event => (event.data as { message: { id: string; role: string; content: { type: string; text?: string }[] } }).message)
+}
+
 describe('DSH project chat entry', () => {
-  it('ensures a visible project primary Session, creates an idempotent request trigger, archives to fallback and stores triggers', async () => {
+  it('keeps the visible project chat Session as an entry and the hidden brain separate', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Alpha', rootPath: host.dir('alpha') })
     const cell = await host.host.ensureCell(project.id)
-    const primary = await host.host.ensurePrimarySession(project.id)
+    let primary = await host.host.ensurePrimarySession(project.id)
     expect(host.sessionHeaders.get(primary.sessionId)).toMatchObject({ cwd: project.rootPath, agentPreset: PROJECT_PRESET })
     expect(host.workspaceSessions.get(realpathSync(project.rootPath!))).toContain(primary.sessionId)
+    expect(host.tools.get(primary.sessionId)?.has('orchestrator_request')).toBe(true)
+    expect(host.tools.get(primary.sessionId)?.has('orchestrator_route')).not.toBe(true)
     await host.userMessage(primary.sessionId, 'm1', '请修复这个 bug')
     const result = await host.runTool(primary.sessionId, 'orchestrator_request', {})
     expect(result).toMatchObject({ trigger_id: expect.any(String), card: expect.any(Object) })
@@ -49,14 +58,20 @@ describe('DSH project chat entry', () => {
     expect(trigger).toMatchObject({ source: 'dsh', human: true, addressed: 'direct', actor: { source: 'dsh', id: 'local-operator' } })
     const again = await host.runTool(primary.sessionId, 'orchestrator_request', {})
     expect(again.trigger_id).toBe(trigger.id)
-    await host.archiveSession(primary.sessionId)
+    const brain = await host.host.ensureFallback(project.id)
+    expect(brain).not.toBe(primary.sessionId)
+    expect(cell.masterId).toBe(brain)
+    expect(host.tools.get(brain)?.has('orchestrator_route')).toBe(true)
+    expect(host.tools.get(brain)?.has('orchestrator_request')).toBe(true)
+    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: brain, role: 'fallback' })
+    expect(host.workspaceRegistry.archivedSessionIds).not.toContain(primary.sessionId)
     host.receiveInCell(project.id, manual('manual-background'))
-    const fallback = await host.host.ensureFallback(project.id)
-    expect(host.host.cell(project.id)!.masterId).toBe(fallback)
-    expect(host.host.cell(project.id)!.store.triggers.get('manual-background')).toBeTruthy()
+    expect(cell.store.triggers.get('manual-background')).toBeTruthy()
+    primary = await host.host.ensurePrimarySession(project.id)
+    expect(host.sessionHeaders.get(primary.sessionId)).toMatchObject({ cwd: project.rootPath, agentPreset: PROJECT_PRESET })
   })
 
-  it('switches automatically to the headless fallback when a trigger arrives after the primary was archived', async () => {
+  it('uses the hidden brain for work even when the visible chat Session is archived', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Auto', rootPath: host.dir('auto') })
@@ -66,17 +81,18 @@ describe('DSH project chat entry', () => {
     await host.archiveSession(primary.sessionId)
     host.receiveInCell(project.id, manual('auto-bg'))
     await cell.idle()
-    const fallback = cell.masterId
-    expect(fallback).not.toBe(primary.sessionId)
+    const brain = cell.masterId
+    expect(brain).not.toBe(primary.sessionId)
     const lease = host.host.projectSessions.lease(project.id)
-    expect(lease).toMatchObject({ activeSessionId: fallback, role: 'fallback', logicalMasterId: cell.logicalMasterId })
+    expect(lease).toMatchObject({ activeSessionId: brain, role: 'fallback', logicalMasterId: cell.logicalMasterId })
     expect(host.host.projectSessions.lease(project.id)?.leaseToken).toBeTruthy()
     expect(cell.store.triggers.get('auto-bg')).toBeTruthy()
-    expect(cell.contextGovernor.session()).toMatchObject({ logicalMasterId: cell.logicalMasterId, physicalSessionId: fallback })
-    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === fallback && delivery.text.includes('auto-bg'))).toBe(true)
+    expect(cell.contextGovernor.session()).toMatchObject({ logicalMasterId: cell.logicalMasterId, physicalSessionId: brain })
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === brain && delivery.text.includes('auto-bg'))).toBe(true)
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === primary.sessionId)).toBe(false)
   })
 
-  it('reopens the primary from a checkpoint, moves the lease back, archives the old fallback, and seeds restoration context', async () => {
+  it('reopening the visible chat Session keeps the hidden brain lease and does not archive it', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Reopen', rootPath: host.dir('reopen') })
@@ -85,50 +101,40 @@ describe('DSH project chat entry', () => {
     const primary = await host.host.ensurePrimarySession(project.id)
     await host.userMessage(primary.sessionId, 'm1', '请修复这个 bug')
     await host.runTool(primary.sessionId, 'orchestrator_request', {})
-    await host.archiveSession(primary.sessionId)
-    const fallback = await host.host.ensureFallback(project.id)
-    expect(cell.masterId).toBe(fallback)
+    const brain = await host.host.ensureFallback(project.id)
+    expect(cell.masterId).toBe(brain)
     expect(cell.contextGovernor.checkpoints().length).toBeGreaterThan(0)
+    const leaseBefore = host.host.projectSessions.lease(project.id)
     const logical = cell.logicalMasterId
     const reopened = await host.host.ensurePrimarySession(project.id)
     expect(reopened).toEqual({ sessionId: primary.sessionId, created: false })
-    expect(cell.masterId).toBe(primary.sessionId)
+    expect(cell.masterId).toBe(brain)
     expect(cell.logicalMasterId).toBe(logical)
-    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: primary.sessionId, role: 'primary' })
-    expect(cell.contextGovernor.checkpoints().length).toBeGreaterThan(0)
-    expect(host.workspaceRegistry.archivedSessionIds).toContain(fallback)
-    const restored = host.deliveries.mock.calls.map(([delivery]) => delivery).filter(delivery => delivery.sessionId === primary.sessionId)
-    expect(restored.some(delivery => delivery.text.includes('router_context_restored'))).toBe(true)
+    expect(host.host.projectSessions.lease(project.id)).toEqual(leaseBefore)
+    expect(host.workspaceRegistry.archivedSessionIds).not.toContain(brain)
+    expect(host.workspaceRegistry.archivedSessionIds).not.toContain(primary.sessionId)
   })
 
-  it('rejects a stale old-brain tool call during handoff without recording a duplicate decision', async () => {
+  it('keeps routing tools off visible chat Sessions and enforces the hidden brain lease', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Lease', rootPath: host.dir('lease') })
     const cell = await host.host.ensureCell(project.id)
     allowManual(cell)
     const primary = await host.host.ensurePrimarySession(project.id)
+    await expect(host.runTool(primary.sessionId, 'orchestrator_route', {
+      decisions: [{ kind: 'ignore', trigger_id: 'stale-1', reason: 'visible chat' }],
+    })).rejects.toThrow(/not registered/i)
     host.receiveInCell(project.id, manual('stale-1', 'work'))
     await cell.idle()
-    const agent = host.agents.get(primary.sessionId)!
-    agent.status = 'running'
-    const handoff = host.host.ensureFallback(project.id)
-    const stale = host.runTool(primary.sessionId, 'orchestrator_route', {
-      decisions: [{ kind: 'ignore', trigger_id: 'stale-1', reason: 'old brain' }],
-    })
-    await expect(stale).rejects.toThrow(/stale|not the active brain/i)
-    const fallback = await handoff
-    expect(cell.masterId).toBe(fallback)
-    expect(cell.store.triggers.disposition('stale-1')?.decisionId).toBeUndefined()
-    expect(cell.store.decisions.byThread('manual:stale-1')).toEqual([])
-    const decided = await host.runTool(fallback, 'orchestrator_route', {
-      decisions: [{ kind: 'ignore', trigger_id: 'stale-1', reason: 'new brain' }],
+    const brain = cell.masterId
+    expect(brain).not.toBe(primary.sessionId)
+    expect(() => host.host.projectSessions.checkLease(primary.sessionId)).toThrow(/stale|not an active project brain/i)
+    const decided = await host.runTool(brain, 'orchestrator_route', {
+      decisions: [{ kind: 'ignore', trigger_id: 'stale-1', reason: 'hidden brain' }],
     }) as { results: { decision?: string }[] }
     expect(decided.results[0]).toMatchObject({ decision: 'ignore' })
     expect(cell.store.decisions.byThread('manual:stale-1')).toHaveLength(1)
-    await expect(host.runTool(primary.sessionId, 'orchestrator_route', {
-      decisions: [{ kind: 'ignore', trigger_id: 'stale-1', reason: 'stale again' }],
-    })).rejects.toThrow(/stale|not the active brain/i)
   })
 
   it('binds extra project chat Sessions as entry Sessions with only request/read/status tools', async () => {
@@ -212,18 +218,19 @@ describe('DSH project chat entry', () => {
     cell.outbox.send(message)
     await cell.outbox.sent()
     expect(cell.outbox.status('held-reply')).toBe('pending')
-    const textDeliveries = () => host.deliveries.mock.calls.map(([delivery]) => delivery)
-      .filter(delivery => delivery.sessionId === primary.sessionId && delivery.text === '最终答复')
-    expect(textDeliveries()).toHaveLength(0)
+    const replies = () => appendedMessages(host, primary.sessionId)
+    expect(replies()).toHaveLength(0)
     const state = await host.api('GET', `projects/${project.id}/state`)
     expect(state.body).toMatchObject({ held: [expect.objectContaining({ id: 'held-reply', sessionId: primary.sessionId })] })
-    await host.host.ensureFallback(project.id)
     await host.host.ensurePrimarySession(project.id)
     expect(cell.outbox.status('held-reply')).toBe('sent')
-    expect(textDeliveries()).toHaveLength(1)
+    expect(replies()).toHaveLength(1)
+    expect(replies()[0]).toMatchObject({ id: 'dsh-superagent:held-reply', role: 'assistant',
+      content: [{ type: 'text', text: '最终答复' }] })
     await host.host.ensurePrimarySession(project.id)
     await cell.outbox.replayPending('dsh')
-    expect(textDeliveries()).toHaveLength(1)
+    expect(replies()).toHaveLength(1)
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === primary.sessionId)).toBe(false)
   })
 
   it('replays a held reply after a direct unarchive of the primary Session', async () => {
@@ -239,12 +246,11 @@ describe('DSH project chat entry', () => {
     expect(cell.outbox.status('direct-held-reply')).toBe('pending')
     await host.unarchiveSession(primary.sessionId)
     await vi.waitFor(() => expect(cell.outbox.status('direct-held-reply')).toBe('sent'))
-    const deliveries = host.deliveries.mock.calls.map(([delivery]) => delivery)
-      .filter(delivery => delivery.sessionId === primary.sessionId && delivery.text === '恢复后发送')
-    expect(deliveries).toHaveLength(1)
+    expect(appendedMessages(host, primary.sessionId)).toMatchObject([{ id: 'dsh-superagent:direct-held-reply',
+      content: [{ type: 'text', text: '恢复后发送' }] }])
   })
 
-  it('switches automatically to fallback when the non-archived primary Session was deleted', async () => {
+  it('keeps processing in the hidden brain when the visible chat Session is missing', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Deleted', rootPath: host.dir('deleted') })
@@ -258,6 +264,7 @@ describe('DSH project chat entry', () => {
     expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: cell.masterId, role: 'fallback' })
     expect(cell.store.triggers.get('deleted-bg')).toBeTruthy()
     expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === cell.masterId && delivery.text.includes('deleted-bg'))).toBe(true)
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === primary.sessionId)).toBe(false)
   })
 
   it('returns gone for a permanently missing Session', async () => {
@@ -311,7 +318,7 @@ describe('DSH project chat entry', () => {
     await expect(host.host.ensurePrimarySession('legacy')).rejects.toThrow(/rootPath|directory/i)
 
     const project = host.registry.create({ name: 'Names', rootPath: host.dir('names') })
-    await host.host.ensureCell(project.id)
+    const cell = await host.host.ensureCell(project.id)
     const primary = await host.host.ensurePrimarySession(project.id)
     const fallback = await host.host.ensureFallback(project.id)
     expect(primary.sessionId).toMatch(new RegExp(`^superagent-${project.id}-primary-\\d+$`))
@@ -322,6 +329,8 @@ describe('DSH project chat entry', () => {
     expect(roleOfSession(fallback)).toBe('fallback')
     expect(host.host.entryBindings.find('dsh-session', primary.sessionId)).toBe(project.id)
     expect(host.host.entryBindings.find('dsh-session', fallback)).toBe(project.id)
+    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: fallback, role: 'fallback' })
+    expect(cell.masterId).toBe(fallback)
   })
 
   it('persists the actual sessionId returned by DSH instead of assuming the requested ID', async () => {
@@ -342,11 +351,11 @@ describe('DSH project chat entry', () => {
     expect(primary).toEqual({ sessionId: 'session-actual-primary', created: true })
     expect(host.sessionHeaders.get('session-actual-primary')).toMatchObject({ cwd: project.rootPath, agentPreset: PROJECT_PRESET })
     expect(host.workspaceSessions.get(realpathSync(project.rootPath!))).toContain('session-actual-primary')
-    expect(host.host.projectSessions.lease(project.id)?.activeSessionId).toBe('session-actual-primary')
     expect(host.host.entryBindings.find('dsh-session', 'session-actual-primary')).toBe(project.id)
     const fallback = await host.host.ensureFallback(project.id)
     expect(fallback).toBe('session-actual-fallback')
     expect(cell.masterId).toBe('session-actual-fallback')
+    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: 'session-actual-fallback', role: 'fallback' })
     expect(host.host.entryBindings.find('dsh-session', 'session-actual-fallback')).toBe(project.id)
   })
 
@@ -418,80 +427,60 @@ describe('DSH project chat entry', () => {
     }
   }, 15_000)
 
-  it('completes a brain handoff while an old-brain tool call is in flight without deadlock or duplicate decisions', async () => {
+  it('rejects handing the brain lease to a visible project chat Session', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Handoff Race', rootPath: host.dir('handoff-race') })
     const cell = await host.host.ensureCell(project.id)
-    allowManual(cell)
     const primary = await host.host.ensurePrimarySession(project.id)
-    host.receiveInCell(project.id, manual('race-1', 'work'))
-    await cell.idle()
-    const oldAgent = host.agents.get(primary.sessionId)!
-    oldAgent.status = 'running'
-    let settleTool!: () => void
-    const toolSettled = new Promise<void>(resolve => { settleTool = resolve })
-    // A real turn waits on its in-flight tool execute to settle before going idle.
-    oldAgent.whenIdle = () => toolSettled
-    const handoff = host.host.ensureFallback(project.id)
-    const stale = host.runTool(primary.sessionId, 'orchestrator_route', {
-      decisions: [{ kind: 'ignore', trigger_id: 'race-1', reason: 'old brain' }],
-    })
-    stale.then(() => settleTool(), () => settleTool())
-    await expect(stale).rejects.toThrow(/stale|not the active brain|aborted/i)
-    const fallback = await handoff
-    expect(cell.masterId).toBe(fallback)
-    expect(cell.store.decisions.byThread('manual:race-1')).toEqual([])
-    const decided = await host.runTool(fallback, 'orchestrator_route', {
-      decisions: [{ kind: 'ignore', trigger_id: 'race-1', reason: 'new brain' }],
-    }) as { results: { decision?: string }[] }
-    expect(decided.results[0]).toMatchObject({ decision: 'ignore' })
-    expect(cell.store.decisions.byThread('manual:race-1')).toHaveLength(1)
-  }, 10_000)
+    await expect(host.host.projectSessions.handoff(project.id, { sessionId: primary.sessionId, role: 'primary' }))
+      .rejects.toThrow(/visible.*not the brain|not the brain/i)
+    expect(cell.masterId).not.toBe(primary.sessionId)
+  })
 
-  it('aborts a queued leased tool call promptly and serializes concurrent brain handoffs', async () => {
+  it('aborts a queued hidden-brain tool call promptly and keeps the hidden brain across concurrent loads', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Handoff Serial', rootPath: host.dir('handoff-serial') })
     const cell = await host.host.ensureCell(project.id)
     const primary = await host.host.ensurePrimarySession(project.id)
+    const brain = await host.host.ensureFallback(project.id)
     const gate = Promise.withResolvers<void>()
-    const first = host.host.projectSessions.runWithLease(primary.sessionId, async () => { await gate.promise; return 'first' })
+    const first = host.host.projectSessions.runWithLease(brain, async () => { await gate.promise; return 'first' })
     const controller = new AbortController()
-    const waiting = host.host.projectSessions.runWithLease(primary.sessionId, () => 'second', controller.signal)
+    const waiting = host.host.projectSessions.runWithLease(brain, () => 'second', controller.signal)
     controller.abort()
     await expect(waiting).rejects.toThrow(/aborted/i)
     gate.resolve()
     await expect(first).resolves.toBe('first')
 
-    const fallback = await host.host.ensureFallback(project.id)
-    const reopened = await host.host.ensurePrimarySession(project.id)
-    expect(reopened.sessionId).toBe(primary.sessionId)
     const [nextFallback, nextPrimary] = await Promise.all([
       host.host.ensureFallback(project.id),
       host.host.ensurePrimarySession(project.id),
     ])
-    expect(nextFallback).toBe(fallback)
+    expect(nextFallback).toBe(brain)
     expect(nextPrimary.sessionId).toBe(primary.sessionId)
     const lease = host.host.projectSessions.lease(project.id)!
-    expect(lease.activeSessionId).toBe(cell.masterId)
+    expect(lease.activeSessionId).toBe(brain)
+    expect(cell.masterId).toBe(brain)
     expect(cell.contextGovernor.session().physicalSessionId).toBe(lease.activeSessionId)
   }, 10_000)
 
-  it('does not eagerly create a hidden primary Session and rejects legacy rollover on project cells', async () => {
+  it('loads cells without an eager hidden brain Session and rejects legacy rollover on project cells', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'No Hidden', rootPath: host.dir('no-hidden') })
     const cell = await host.host.ensureCell(project.id)
     expect(host.agents.size).toBe(0)
     const primary = await host.host.ensurePrimarySession(project.id)
-    const lease = host.host.projectSessions.lease(project.id)!
+    expect(host.host.projectSessions.lease(project.id)).toBeUndefined()
     const session = cell.contextGovernor.session()
     await expect(cell.rolloverMasterSession()).rejects.toThrow(/brain lease|project cell/i)
-    expect(host.host.projectSessions.lease(project.id)).toEqual(lease)
+    expect(host.host.projectSessions.lease(project.id)).toBeUndefined()
     expect(cell.contextGovernor.session()).toEqual(session)
     expect(host.agents.has(cell.logicalMasterId)).toBe(false)
-    expect(cell.masterId).toBe(primary.sessionId)
+    expect(cell.masterId).toBe(cell.logicalMasterId)
+    expect(cell.masterId).not.toBe(primary.sessionId)
     expect(host.agents.has(primary.sessionId)).toBe(true)
   })
 
@@ -512,6 +501,68 @@ describe('DSH project chat entry', () => {
     host.ctx.emit('agent-preset/selected', primary.sessionId, 'standard')
     await vi.waitFor(() => expect(host.agentPresets.select).toHaveBeenCalledWith(host.agents.get(primary.sessionId), PROJECT_PRESET))
   })
+
+  it('replaces a legacy mixed primary with a clean chat Session, archives the old one and moves the brain to the hidden Session', async () => {
+    h = await startHostRuntime()
+    const host = h
+    const project = host.registry.create({ name: 'Clean Chat', rootPath: host.dir('clean-chat') })
+    const cell = await host.host.ensureCell(project.id)
+    const oldId = 'session-legacy-mixed-primary'
+    await host.controller.create({ sessionId: oldId, cwd: project.rootPath, agentPreset: PROJECT_PRESET })
+    cell.store.set(KV.dsh.sessions, { primary: oldId, entries: [], roles: { [oldId]: 'primary' } })
+    cell.store.set(KV.dsh.lease, { projectId: project.id, logicalMasterId: cell.logicalMasterId,
+      activeSessionId: oldId, role: 'primary', epoch: 1, leaseToken: 'legacy' })
+    const clean = await host.host.ensurePrimarySession(project.id)
+    expect(clean.created).toBe(true)
+    expect(clean.sessionId).not.toBe(oldId)
+    const state = cell.store.get(KV.dsh.sessions)!
+    expect(state.chatVersion).toBe(2)
+    expect(state.primary).toBe(clean.sessionId)
+    expect(state.retired).toContain(oldId)
+    expect(state.roles[oldId]).toBeUndefined()
+    expect(host.workspaceRegistry.archivedSessionIds).toContain(oldId)
+    expect(host.host.entryBindings.find('dsh-session', oldId)).toBeUndefined()
+    expect(host.host.entryBindings.find('dsh-session', clean.sessionId)).toBe(project.id)
+    const lease = host.host.projectSessions.lease(project.id)!
+    expect(lease).toMatchObject({ role: 'fallback', activeSessionId: state.fallback })
+    expect(lease.activeSessionId).not.toBe(oldId)
+    expect(cell.masterId).toBe(state.fallback)
+    expect(host.tools.get(clean.sessionId)?.has('orchestrator_request')).toBe(true)
+    expect(host.tools.get(clean.sessionId)?.has('orchestrator_route')).not.toBe(true)
+    await expect(host.host.ensurePrimarySession(project.id)).resolves.toEqual({ sessionId: clean.sessionId, created: false })
+    expect(host.sessionHeaders.get(clean.sessionId)).toMatchObject({ cwd: project.rootPath, agentPreset: PROJECT_PRESET })
+    expect(host.workspaceSessions.get(realpathSync(project.rootPath!))).toContain(clean.sessionId)
+  })
+
+  it('replaces a legacy mixed primary when its cell reloads after a host restart', async () => {
+    const first = await startHostRuntime({ keepDirectory: true })
+    const directory = first.directory
+    let projectId = ''
+    try {
+      projectId = first.registry.create({ name: 'Load Migrate', rootPath: first.dir('load-migrate') }).id
+      const cell = await first.host.ensureCell(projectId)
+      await first.controller.create({ sessionId: 'session-legacy-on-load', cwd: cell.project.rootPath, agentPreset: PROJECT_PRESET })
+      cell.store.set(KV.dsh.sessions, { primary: 'session-legacy-on-load', entries: [], roles: { 'session-legacy-on-load': 'primary' } })
+    } finally {
+      await first.stop()
+    }
+    const second = await startHostRuntime({ directory, keepDirectory: true })
+    h = second
+    try {
+      const cell = await second.host.ensureCell(projectId)
+      const state = cell.store.get(KV.dsh.sessions)!
+      expect(state.chatVersion).toBe(2)
+      expect(state.primary).not.toBe('session-legacy-on-load')
+      expect(state.retired).toContain('session-legacy-on-load')
+      expect(second.workspaceRegistry.archivedSessionIds).toContain('session-legacy-on-load')
+      expect(second.tools.get(state.primary!)?.has('orchestrator_request')).toBe(true)
+      expect(second.tools.get(state.primary!)?.has('orchestrator_route')).not.toBe(true)
+    } finally {
+      await second.stop()
+      h = undefined
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 15_000)
 
   it('exposes the open-main-session project action, opening or returning the primary Session', async () => {
     h = await startHostRuntime()
@@ -555,7 +606,8 @@ describe('ProjectSessionManager and ContextGovernor', () => {
     const host = h
     const project = host.registry.create({ name: 'Fail Handoff', rootPath: host.dir('fail-handoff') })
     const cell = await host.host.ensureCell(project.id)
-    const primary = await host.host.ensurePrimarySession(project.id)
+    await host.host.ensurePrimarySession(project.id)
+    const brain = await host.host.ensureFallback(project.id)
     const leaseBefore = host.host.projectSessions.lease(project.id)!
     const sessionsBefore = structuredClone(cell.store.get(KV.dsh.sessions))
     await expect(host.host.projectSessions.handoff(project.id, { sessionId: 'ghost', role: 'fallback' }))
@@ -572,8 +624,8 @@ describe('ProjectSessionManager and ContextGovernor', () => {
       .rejects.toThrow('seed prompt failed')
     prompt.mockRestore()
     expect(host.host.projectSessions.lease(project.id)).toEqual(leaseBefore)
-    expect(cell.masterId).toBe(primary.sessionId)
-    expect(cell.contextGovernor.session().physicalSessionId).toBe(primary.sessionId)
+    expect(cell.masterId).toBe(brain)
+    expect(cell.contextGovernor.session().physicalSessionId).toBe(brain)
     expect(cell.store.get(KV.dsh.sessions)).toEqual(sessionsBeforeSeed)
     expect(host.host.projectSessions.sessionRole('session-seed-fail')).toBe('entry')
     expect(cell.sessions.sessionRole('session-seed-fail')).toBe('entry')
@@ -583,7 +635,7 @@ describe('ProjectSessionManager and ContextGovernor', () => {
     expect(host.tools.get('session-seed-fail')?.has('orchestrator_request')).toBe(true)
   })
 
-  it('keeps the logical master identity stable across primary to fallback and back handoffs', async () => {
+  it('keeps the logical master identity and hidden brain lease while reopening the visible chat Session', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Stable', rootPath: host.dir('stable') })
@@ -596,10 +648,9 @@ describe('ProjectSessionManager and ContextGovernor', () => {
     const reopened = await host.host.ensurePrimarySession(project.id)
     expect(reopened.sessionId).toBe(primary.sessionId)
     const leaseTwo = host.host.projectSessions.lease(project.id)!
-    expect(leaseTwo).toMatchObject({ activeSessionId: primary.sessionId, role: 'primary' })
-    expect(leaseTwo.epoch).toBeGreaterThan(leaseOne.epoch)
-    expect(leaseTwo.leaseToken).not.toBe(leaseOne.leaseToken)
+    expect(leaseTwo).toEqual(leaseOne)
     expect(cell.contextGovernor.session().logicalMasterId).toBe(cell.logicalMasterId)
+    expect(cell.contextGovernor.session().physicalSessionId).toBe(fallback)
   })
 
   it('uses ROUTER_PRESET for the fallback Session and keeps the preset role-aware', async () => {
@@ -623,6 +674,6 @@ describe('ProjectSessionManager and ContextGovernor', () => {
     host.agentPresets.select.mockClear()
     host.ctx.emit('agent-preset/selected', primary.sessionId, 'standard')
     await vi.waitFor(() => expect(host.agentPresets.select).toHaveBeenCalledWith(host.agents.get(primary.sessionId), PROJECT_PRESET))
-    expect(cell.masterId).toBe(primary.sessionId)
+    expect(cell.masterId).not.toBe(primary.sessionId)
   })
 })

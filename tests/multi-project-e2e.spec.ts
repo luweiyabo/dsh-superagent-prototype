@@ -43,6 +43,13 @@ function allowManual(cell: { store: Pick<Store, 'settings' | 'saveSettings'> }):
     sources: { ...settings.policy.sources, manual: { allowed: [{ id: 'alice', name: 'Alice' }], admission: {} } } } })
 }
 
+/** Assistant messages appended to a Session log, in order. */
+function appendedMessages(host: HostRuntimeHost, sessionId: string) {
+  const session = (host.agents.get(sessionId) as unknown as { session?: { appended?: { type: string; data: unknown }[] } } | undefined)?.session
+  return (session?.appended ?? []).filter(event => event.type === 'assistant/message')
+    .map(event => (event.data as { message: { id: string; role: string; content: { type: string; text?: string }[] } }).message)
+}
+
 function seedProjectSettings(host: HostRuntimeHost, projectId: string, mutate: (settings: Settings) => Settings): void {
   const store = new Store(join(host.registry.stateDirOf(projectId), 'orchestrator.sqlite'))
   try { store.saveSettings(SettingsSchema.parse(mutate(store.settings()))) } finally { store.close() }
@@ -249,8 +256,12 @@ describe('multi-project end-to-end acceptance', () => {
     // Both entries share the project's one database, engine and tickets.
     expect(cell.store.receipts).toBeDefined()
     expect(host.host.cell(project.id)).toBe(cell)
+    await cell.idle()
+    const brain = cell.masterId
+    expect(brain).not.toBe(primary.sessionId)
+    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: brain, role: 'fallback' })
 
-    const routed = await host.runTool(primary.sessionId, 'orchestrator_route', {
+    const routed = await host.runTool(brain, 'orchestrator_route', {
       decisions: [
         { kind: 'accept', trigger_id: dshTrigger.id, title: 'Fix DSH request', worktree_name: 'fix-dsh', acknowledgement: '收到，修复 DSH 请求。' },
         { kind: 'accept', trigger_id: feishuTrigger.id, title: 'Fix Feishu request', worktree_name: 'fix-feishu', acknowledgement: '收到，修复飞书请求。' },
@@ -263,18 +274,22 @@ describe('multi-project end-to-end acceptance', () => {
     expect(cell.store.tickets.list()).toHaveLength(2)
 
     // A duplicate submission/accept of the same trigger never creates another ticket.
-    const duplicate = await host.runTool(primary.sessionId, 'orchestrator_route', {
+    const duplicate = await host.runTool(brain, 'orchestrator_route', {
       decisions: [{ kind: 'accept', trigger_id: dshTrigger.id, title: 'Fix DSH request', worktree_name: 'fix-dsh', acknowledgement: '收到，修复 DSH 请求。' }],
     }) as { results: { ticket?: { ticket_id: string }; reason?: string }[] }
     expect(duplicate.results[0]?.ticket?.ticket_id).toBe(tickets[0])
     expect(cell.store.tickets.list()).toHaveLength(2)
 
-    // Replies go back to the originating channel: DSH delivers into the Session; Feishu posts a threaded reply.
+    // Replies go back to the originating channel: DSH appends an assistant reply to the chat Session; Feishu posts a threaded reply.
     const dshReply: OutboundMessage = { id: 'dsh-reply-1', channel: dshTrigger.channel!, text: 'DSH 修复完成', kind: 'reply' }
     cell.outbox.send(dshReply)
     await cell.outbox.sent()
     expect(cell.outbox.status(dshReply.id)).toBe('sent')
-    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === primary.sessionId && delivery.text === 'DSH 修复完成')).toBe(true)
+    const dshMessages = appendedMessages(host, primary.sessionId)
+    expect(dshMessages.at(-1)).toMatchObject({ id: 'dsh-superagent:dsh-reply-1', role: 'assistant',
+      content: [{ type: 'text', text: 'DSH 修复完成' }] })
+    expect(dshMessages.some(message => JSON.stringify(message.content).includes('收到，修复 DSH 请求。'))).toBe(true)
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === primary.sessionId)).toBe(false)
 
     larkCall.mockClear()
     const feishuReply: OutboundMessage = { id: 'feishu-reply-1', channel: feishuTrigger.channel!, text: '飞书修复完成', kind: 'reply' }
@@ -284,6 +299,10 @@ describe('multi-project end-to-end acceptance', () => {
     expect(JSON.stringify(larkCall.mock.calls)).toContain('+messages-reply')
     expect(JSON.stringify(larkCall.mock.calls)).toContain('om_11')
     expect(JSON.stringify(larkCall.mock.calls)).toContain('飞书修复完成')
+    // Feishu-origin work and replies never appear in the visible DSH chat Session.
+    expect(appendedMessages(host, primary.sessionId)).toHaveLength(dshMessages.length)
+    expect(appendedMessages(host, primary.sessionId).some(message => JSON.stringify(message.content).includes('飞书'))).toBe(false)
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === primary.sessionId)).toBe(false)
   }, 30_000)
 
   it('filters revoked DSH operators via policy and synchronizes operatorId changes with the allowlist and audit', async () => {
@@ -297,7 +316,9 @@ describe('multi-project end-to-end acceptance', () => {
     await host.userMessage(primary.sessionId, 'm1', 'first request')
     const first = await host.runTool(primary.sessionId, 'orchestrator_request', {}) as { trigger_id: string }
     await cell.idle()
-    await host.runTool(primary.sessionId, 'orchestrator_route', {
+    const brain = cell.masterId
+    expect(brain).not.toBe(primary.sessionId)
+    await host.runTool(brain, 'orchestrator_route', {
       decisions: [{ kind: 'ignore', trigger_id: first.trigger_id, reason: 'first handled' }],
     })
 
@@ -338,12 +359,12 @@ describe('multi-project end-to-end acceptance', () => {
     expect(cell.store.triggers.get(asBob.trigger_id)?.actor).toEqual({ source: 'dsh', id: 'bob' })
     await cell.idle()
     expect(host.deliveries.mock.calls.some(([delivery]) => delivery.text.includes(asBob.trigger_id))).toBe(true)
-    await host.runTool(primary.sessionId, 'orchestrator_route', {
+    await host.runTool(brain, 'orchestrator_route', {
       decisions: [{ kind: 'ignore', trigger_id: asBob.trigger_id, reason: 'bob handled' }],
     })
   }, 30_000)
 
-  it('restores the primary DSH brain from fallback with held reply replay, checkpoint context, and stale lease rejection (spec §15.3)', async () => {
+  it('keeps the hidden brain as orchestrator while the visible chat Session is archived, and replays held DSH replies once (spec §15.3)', async () => {
     h = await startHostRuntime()
     const host = h
     const project = host.registry.create({ name: 'Fallback', rootPath: host.dir('fallback') })
@@ -353,16 +374,22 @@ describe('multi-project end-to-end acceptance', () => {
     expect(host.sessionHeaders.get(primary.sessionId)).toMatchObject({ cwd: project.rootPath, agentPreset: PROJECT_PRESET })
     expect(host.workspaceSessions.get(realpathSync(project.rootPath!))).toContain(primary.sessionId)
     expect(cell.sessions.sessionRole(primary.sessionId)).toBe('primary')
-    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: primary.sessionId, role: 'primary' })
+    expect(host.host.projectSessions.lease(project.id)).toBeUndefined()
 
     await host.userMessage(primary.sessionId, 'm1', 'please fix the primary task')
     const request = await host.runTool(primary.sessionId, 'orchestrator_request', {}) as { trigger_id: string }
-    const accepted = await host.runTool(primary.sessionId, 'orchestrator_route', {
+    await cell.idle()
+    const brain = cell.masterId
+    expect(brain).not.toBe(primary.sessionId)
+    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: brain, role: 'fallback', logicalMasterId: cell.logicalMasterId })
+    const accepted = await host.runTool(brain, 'orchestrator_route', {
       decisions: [{ kind: 'accept', trigger_id: request.trigger_id, title: 'Fix primary task', worktree_name: 'fix-primary', acknowledgement: '收到，修复主任务。' }],
     }) as { results: { ticket?: { ticket_id: string } }[] }
     await cell.idle()
     const t1 = accepted.results[0]?.ticket?.ticket_id
     expect(t1).toBeTruthy()
+    const repliesBefore = appendedMessages(host, primary.sessionId).length
+    const hasReply = (id: string) => appendedMessages(host, primary.sessionId).some(message => message.id === `dsh-superagent:${id}`)
 
     const logical = cell.logicalMasterId
     await host.archiveSession(primary.sessionId)
@@ -374,16 +401,15 @@ describe('multi-project end-to-end acceptance', () => {
     await cell.outbox.sent()
     expect(cell.outbox.status(held.id)).toBe('pending')
     expect((await host.api('GET', `projects/${project.id}/state`)).body).toMatchObject({ held: [expect.objectContaining({ id: held.id, sessionId: primary.sessionId })] })
-    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.text === held.text)).toBe(false)
+    expect(hasReply(held.id)).toBe(false)
 
-    // A background trigger automatically activates the headless fallback brain and is processed there.
+    // A background trigger is processed by the same hidden brain while the visible chat Session is archived.
     host.receiveInCell(project.id, manual('bg-after-archive', 'background work'))
     await cell.idle()
-    const fallback = cell.masterId
-    expect(fallback).not.toBe(primary.sessionId)
-    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: fallback, role: 'fallback', logicalMasterId: logical })
-    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === fallback && delivery.text.includes('bg-after-archive'))).toBe(true)
-    const bgAccepted = await host.runTool(fallback, 'orchestrator_route', {
+    expect(cell.masterId).toBe(brain)
+    expect(host.host.projectSessions.lease(project.id)).toMatchObject({ activeSessionId: brain, role: 'fallback', logicalMasterId: logical })
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === brain && delivery.text.includes('bg-after-archive'))).toBe(true)
+    const bgAccepted = await host.runTool(brain, 'orchestrator_route', {
       decisions: [{ kind: 'accept', trigger_id: 'bg-after-archive', title: 'Fix background work', worktree_name: 'fix-bg', acknowledgement: '收到，处理后台任务。' }],
     }) as { results: { ticket?: { ticket_id: string } }[] }
     await cell.idle()
@@ -391,60 +417,25 @@ describe('multi-project end-to-end acceptance', () => {
     expect(t2).toBeTruthy()
     expect(cell.store.decisions.byThread('manual:bg-after-archive')).toHaveLength(1)
 
-    host.receiveInCell(project.id, manual('bg-stale'))
-    await cell.idle()
-    expect(cell.store.decisions.byThread('manual:bg-stale')).toEqual([])
-    const fallbackAgent = host.agents.get(fallback)!
-    fallbackAgent.status = 'running'
     const leaseBefore = host.host.projectSessions.lease(project.id)!
-
-    const reopening = host.host.ensurePrimarySession(project.id)
-    // A tool call from the old brain that reaches the mailbox during handoff must fail stale and record no decision.
-    const staleCall = host.runTool(fallback, 'orchestrator_route', {
-      decisions: [{ kind: 'ignore', trigger_id: 'bg-stale', reason: 'old brain' }],
-    })
-    await expect(staleCall).rejects.toThrow(/stale|not the active brain/i)
-    await expect(reopening).resolves.toEqual({ sessionId: primary.sessionId, created: false })
-
-    const leaseAfter = host.host.projectSessions.lease(project.id)!
-    expect(cell.masterId).toBe(primary.sessionId)
+    await expect(host.host.ensurePrimarySession(project.id)).resolves.toEqual({ sessionId: primary.sessionId, created: false })
+    expect(cell.masterId).toBe(brain)
     expect(cell.logicalMasterId).toBe(logical)
-    expect(cell.contextGovernor.session()).toMatchObject({ logicalMasterId: logical, physicalSessionId: primary.sessionId })
-    expect(leaseAfter).toMatchObject({ activeSessionId: primary.sessionId, role: 'primary', logicalMasterId: logical })
-    expect(leaseAfter.epoch).toBeGreaterThan(leaseBefore.epoch)
-    expect(leaseAfter.leaseToken).not.toBe(leaseBefore.leaseToken)
-    expect(host.workspaceRegistry.archivedSessionIds).toContain(fallback)
+    expect(cell.contextGovernor.session()).toMatchObject({ logicalMasterId: logical, physicalSessionId: brain })
+    expect(host.host.projectSessions.lease(project.id)).toEqual(leaseBefore)
+    expect(host.workspaceRegistry.archivedSessionIds).not.toContain(brain)
     expect(host.workspaceRegistry.archivedSessionIds).not.toContain(primary.sessionId)
     expect(cell.contextGovernor.checkpoints().length).toBeGreaterThan(0)
     expect(cell.store.decisions.byThread('manual:bg-after-archive')).toHaveLength(1)
-    expect(cell.store.decisions.byThread('manual:bg-stale')).toEqual([])
 
-    const primaryDeliveries = host.deliveries.mock.calls.map(([delivery]) => delivery).filter(delivery => delivery.sessionId === primary.sessionId)
-    const restorations = primaryDeliveries.map(delivery => {
-      try { return JSON.parse(delivery.text) as { kind?: string; checkpoint_id?: string; snapshot?: { active_tickets?: { id: string }[] } } }
-      catch { return undefined }
-    }).filter(payload => payload?.kind === 'router_context_restored')
-    expect(restorations.length).toBeGreaterThan(0)
-    const restoration = restorations.at(-1)
-    expect(restoration).toMatchObject({ kind: 'router_context_restored', checkpoint_id: expect.any(String) })
-    expect(restoration?.snapshot?.active_tickets?.map(ticket => ticket.id)).toEqual(expect.arrayContaining([t1, t2]))
-
-    // The held reply was retained while archived and replayed exactly once after reopening.
+    // The held reply is replayed once into the reopened chat Session as an assistant message without waking it.
     expect(cell.outbox.status(held.id)).toBe('sent')
-    expect(primaryDeliveries.filter(delivery => delivery.text === held.text)).toHaveLength(1)
+    expect(appendedMessages(host, primary.sessionId).find(message => message.id === `dsh-superagent:${held.id}`)).toMatchObject({
+      role: 'assistant', content: [{ type: 'text', text: '待恢复后发送的结果' }],
+    })
     await cell.outbox.replayPending('dsh')
-    expect(host.deliveries.mock.calls.map(([delivery]) => delivery).filter(delivery => delivery.sessionId === primary.sessionId && delivery.text === held.text)).toHaveLength(1)
-
-    // The stale brain stays fenced after handoff; the active primary brain records exactly one decision.
-    await expect(host.runTool(fallback, 'orchestrator_route', {
-      decisions: [{ kind: 'ignore', trigger_id: 'bg-stale', reason: 'stale again' }],
-    })).rejects.toThrow(/stale|not the active brain/i)
-    expect(cell.store.decisions.byThread('manual:bg-stale')).toEqual([])
-    const decided = await host.runTool(primary.sessionId, 'orchestrator_route', {
-      decisions: [{ kind: 'ignore', trigger_id: 'bg-stale', reason: 'handled by primary' }],
-    }) as { results: { decision?: string }[] }
-    expect(decided.results[0]?.decision).toBe('ignore')
-    expect(cell.store.decisions.byThread('manual:bg-stale')).toHaveLength(1)
+    expect(appendedMessages(host, primary.sessionId)).toHaveLength(repliesBefore + 1)
+    expect(host.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === primary.sessionId)).toBe(false)
   }, 30_000)
 
   it('keeps entry Sessions workspace-bound and limited to request/read/status tools without conflicting with the primary Session', async () => {
@@ -468,6 +459,9 @@ describe('multi-project end-to-end acceptance', () => {
     expect([...host.tools.get('session-entry-1')!.keys()].sort()).toEqual([
       'orchestrator_read', 'orchestrator_request', 'orchestrator_ticket_request_status',
     ])
+    expect([...host.tools.get(primary.sessionId)!.keys()].sort()).toEqual([
+      'orchestrator_read', 'orchestrator_request', 'orchestrator_ticket_request_status',
+    ])
     expect(host.workspaceSessions.get(root)).toContain('session-entry-1')
     await expect(host.runTool('session-entry-1', 'orchestrator_route', { decisions: [] })).rejects.toThrow(/not registered/i)
     await expect(host.runTool('session-entry-1', 'orchestrator_reply', { ticket_id: 'missing', purpose: 'answer', text: 'x' })).rejects.toThrow(/not registered/i)
@@ -476,7 +470,10 @@ describe('multi-project end-to-end acceptance', () => {
     const entryRequest = await host.runTool('session-entry-1', 'orchestrator_request', {}) as { trigger_id: string }
     const trigger = cell.store.triggers.get(entryRequest.trigger_id)!
     expect(trigger).toMatchObject({ source: 'dsh', actor: { source: 'dsh', id: 'local-operator' }, meta: { messageId: 'e1' } })
-    await host.runTool(primary.sessionId, 'orchestrator_route', {
+    await cell.idle()
+    const brain = cell.masterId
+    expect(brain).not.toBe(primary.sessionId)
+    await host.runTool(brain, 'orchestrator_route', {
       decisions: [{ kind: 'accept', trigger_id: trigger.id, title: 'Fix entry request', worktree_name: 'fix-entry', acknowledgement: '收到，查看入口请求。' }],
     })
     await cell.idle()
@@ -671,7 +668,9 @@ describe('multi-project end-to-end acceptance', () => {
     const dshRequest = await host.runTool(primary.sessionId, 'orchestrator_request', {}) as { trigger_id: string }
     cell.receive(manual('local-manual', '整理会议记录'))
     await cell.idle()
-    const routed = await host.runTool(primary.sessionId, 'orchestrator_route', {
+    const brain = cell.masterId
+    expect(brain).not.toBe(primary.sessionId)
+    const routed = await host.runTool(brain, 'orchestrator_route', {
       decisions: [
         { kind: 'accept', trigger_id: dshRequest.trigger_id, title: '整理项目笔记', worktree_name: 'study-notes', acknowledgement: '收到，整理笔记。' },
         { kind: 'accept', trigger_id: 'local-manual', title: '整理会议记录', worktree_name: 'meeting-notes', acknowledgement: '收到，整理会议记录。' },
@@ -935,6 +934,6 @@ exit 0`
     await vi.waitFor(() => expect(host.tools.get(primary.sessionId)?.has('orchestrator_request')).toBe(true))
     const reloaded = host.host.cell(project.id)!
     expect(reloaded.store.triggers.get('kept-while-unloaded')?.text).toBe('still stored')
-    expect(reloaded.masterId).toBe(primary.sessionId)
+    expect(reloaded.masterId).not.toBe(primary.sessionId)
   }, 30_000)
 })

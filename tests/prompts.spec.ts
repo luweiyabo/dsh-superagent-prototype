@@ -7,7 +7,7 @@ import { Prompts, builtInBase, composePrompt, defaultPrompts, policySection, pro
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion } from '../src/policy.ts'
-import { guides, handoffPolicy, mainAdmissionPolicy, masterPrompt, sharedPrompt, workerPrompt } from '../src/app/context.ts'
+import { entryPrompt, guides, handoffPolicy, mainAdmissionPolicy, masterPrompt, sharedPrompt, workerPrompt } from '../src/app/context.ts'
 import { promptFile } from '../src/app/skill-files.ts'
 import { packagePath } from '../src/infra/paths.ts'
 import type { Variable } from '../src/app/execution-environment.ts'
@@ -68,6 +68,19 @@ it('reads a prompt file whatever its line ends and blank lines, and names a miss
     expect(() => promptFile(name('blank'))).toThrow(`Empty packaged file: ${join(dir, 'blank.md')}`)
     expect(() => promptFile(name('absent'))).toThrow(`Missing packaged file: ${join(dir, 'absent.md')}`)
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('composes visible project chat entries from shared and entry instructions, without orchestrator routing rules', () => {
+  withStore(store => {
+    const config = { ...defaultPrompts(), communication: 'Reply briefly.' }
+    const prompt = promptsOf(store).composeEntry(config)
+    expect(prompt).toContain(sharedPrompt)
+    expect(prompt).toContain(entryPrompt)
+    expect(prompt).toContain('## Communication\nReply briefly.')
+    expect(prompt).not.toContain(masterPrompt)
+    expect(prompt).not.toContain(guides.dispatch!)
+    expect(prompt).not.toContain(mainAdmissionPolicy)
+  })
 })
 
 it('leaves the UI before-and-after evidence to the delivery requirements, which a team can change', () => {

@@ -27,7 +27,7 @@ export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'> & { atomic?: <T>(work: () => T) => T }
-  readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
+  readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'composeEntry' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
   readonly health: HealthEntry
@@ -163,6 +163,19 @@ export class Sessions implements SessionRoleHost {
   setSessionRole(sessionId: string, role: SessionRole): void { this.roles.set(sessionId, role) }
   /** Clears an explicitly assigned role, falling back to ID inference. */
   clearSessionRole(sessionId: string): void { this.roles.delete(sessionId) }
+  /** Releases decorations and persisted role mappings for a visible Session retired by the clean-chat migration. */
+  retire(sessionId: string): void {
+    const mappings = this.storedMappings()
+    const actual = this.resolveFromMappings(sessionId, mappings)
+    let changed = false
+    for (const id of new Set([sessionId, actual])) {
+      if (mappings.roles[id] !== undefined) { delete mappings.roles[id]; changed = true }
+      this.roles.delete(id)
+    }
+    if (changed) this.saveMappings(mappings)
+    const agent = this.ctx.agents.get(sessionId as SessionId) ?? this.ctx.agents.get(actual as SessionId)
+    if (agent) this.release(agent)
+  }
   private storedMappings(): StoredSessionMappings {
     const stored = this.host.store.get<StoredSessionMappings>(KV.dsh.ids)
     return stored
@@ -490,16 +503,18 @@ export class Sessions implements SessionRoleHost {
   private async decorate(agent: Agent): Promise<void> {
     const host = this.host
     const role = this.sessionRole(agent.id)
-    const master = role === 'primary' || role === 'fallback'
-    const entry = role === 'entry'
+    // Project cells keep the orchestrator in the hidden fallback brain; visible primary and entry Sessions are chat entries.
+    // Legacy non-cell runtimes still use their main Session as the orchestrator.
+    const master = role === 'fallback' || (role === 'primary' && !host.projectCell)
+    const entry = role === 'entry' || (role === 'primary' && !!host.projectCell)
     const ticket = role === 'worker' ? this.ticketOf(agent) : undefined
-    const bindingRole: SessionRole | undefined = master ? role : entry ? 'entry' : ticket ? 'worker' : undefined
+    const bindingRole: SessionRole | undefined = master || entry ? role : ticket ? 'worker' : undefined
     const existing = this.bindings.get(agent)
     if (existing && existing.role === bindingRole) return
     if (existing) this.release(agent)
     if (!bindingRole) { this.limitSubagent(agent); return }
     if (master) this.roles.set(agent.id, role!)
-    else if (entry) this.roles.set(agent.id, 'entry')
+    else if (role === 'primary' || role === 'entry') this.roles.set(agent.id, role)
     else this.roles.set(agent.id, 'worker')
     const binding: SessionBinding = { disposers: [], role: bindingRole }
     this.bindings.set(agent, binding)
@@ -510,7 +525,10 @@ export class Sessions implements SessionRoleHost {
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
-      const composed = host.prompts.compose(version.config, master || entry ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+      const composed = master
+        ? host.prompts.compose(version.config, 'orchestrator', current ? host.environment(current) : undefined)
+        : entry ? host.prompts.composeEntry(version.config)
+          : host.prompts.compose(version.config, 'worker', current ? host.environment(current) : undefined)
       return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
     }, ...(master || entry ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.

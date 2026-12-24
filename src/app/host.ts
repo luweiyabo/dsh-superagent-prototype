@@ -27,7 +27,7 @@ import { WorkerScheduler } from './worker-scheduler.ts'
 import type { Health, SourceHost, SourceContext, SourceHostIngressProject } from '../sources/host.ts'
 import type { SourceKind } from '../sources/kind.ts'
 import { SourceRegistry } from '../sources/registry.ts'
-import { createDshKind } from '../sources/dsh.ts'
+import { createDshKind, SOURCE as DSH_SOURCE } from '../sources/dsh.ts'
 import { feishuKind } from '../sources/feishu.ts'
 import { feishuBotKey } from '../sources/feishu-router.ts'
 
@@ -109,6 +109,7 @@ export class HostRuntime extends Service implements SourceHost {
     })
     this.projectSessions = new ProjectSessionManager({ context: ctx, host: this })
     this.sources.register(createDshKind({ deliver: (sessionId, message) => this.projectSessions.deliverToSession(sessionId, message) }))
+    this.reportDshReady(this.sources)
     // Host-level DSH listeners stay active while cells hibernate/unload and lazily load/decorate the owning cell first.
     this.disposeAgentCreated = ctx.on('agent/created', async ({ agent }) => { await this.adoptAgent(agent); return undefined })
     this.disposeSessionCreated = ctx.on('session/created', session => this.loadSessionCell(session))
@@ -489,12 +490,12 @@ export class HostRuntime extends Service implements SourceHost {
     }
   }
 
-  /** Opens or creates a project's visible primary Session in its root Workspace, leases the brain to it, and replays held replies. */
+  /** Opens or creates a project's visible chat-only primary Session in its root Workspace and replays held replies. */
   ensurePrimarySession(projectId: string): Promise<{ sessionId: string; created: boolean }> {
     return this.projectSessions.ensurePrimary(projectId)
   }
 
-  /** Creates or restores the hidden router-preset fallback brain in the project state directory and leases the brain to it. */
+  /** Creates or restores the hidden router-preset brain in the project state directory and leases the brain to it. */
   ensureFallback(projectId: string): Promise<string> {
     return this.projectSessions.ensureFallback(projectId)
   }
@@ -623,11 +624,15 @@ export class HostRuntime extends Service implements SourceHost {
       }, cellOptions)
       for (const kind of this.hostKinds.values()) this.attachKind(cell, kind)
       await cell.ready
+      this.reportDshReady(cell.sources)
       const current = this.registryStore?.get(project.id)
       if (!current || current.status === 'archived') throw new Error(`Project is archived: ${project.id}`)
       if (this.closing) throw new Error('HostRuntime is stopping')
       this.cells.set(project.id, cell)
       this.hibernated.delete(project.id)
+      await this.projectSessions.migrateLegacyChat(project.id).catch(error => {
+        this.ctx.logger.warn('dsh-superagent could not replace legacy project chat Session for %s: %s', project.id, String(error))
+      })
       this.scheduler.refresh()
       this.notifyProjectsChanged()
       return cell
@@ -1483,6 +1488,12 @@ export class HostRuntime extends Service implements SourceHost {
         this.ctx.logger.warn('dsh-superagent project change listener failed: %s', String(error))
       }
     }
+  }
+
+  /** Marks the host-owned DSH project chat Source ready; its ingress is the host's Session listeners, not a polling loop. */
+  private reportDshReady(sources: SourceRegistry): void {
+    try { sources.healthEntries([DSH_SOURCE]).get(DSH_SOURCE)?.set({ state: 'ready', detail: 'DSH project chat ready', at: new Date().toISOString() }) }
+    catch { /* Best-effort health update. */ }
   }
 
   private attachKind(cell: Runtime, kind: SourceKind): void {

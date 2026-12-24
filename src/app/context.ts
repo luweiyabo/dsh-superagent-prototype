@@ -6,6 +6,7 @@ export { textPage } from './cards.ts'
 /** Built-in host-delivery and tool-usage rules shared by all Sessions; a team may override them (`builtInParts`). */
 export const sharedPrompt = promptFile('shared')
 export const masterPrompt = promptFile('orchestrator')
+export const entryPrompt = promptFile('entry')
 export const workerPrompt = promptFile('worker')
 /** Built-in policy sections referenced by role prompts; a team may override them. */
 export const guides: Readonly<Record<string, string>> = Object.fromEntries(['subscriptions', 'replies', 'dispatch', 'work']

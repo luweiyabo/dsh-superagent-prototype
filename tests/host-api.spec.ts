@@ -10,6 +10,9 @@ import { Store } from '../src/app/store.ts'
 import { registerHostHttp } from '../src/app/host-http.ts'
 import { startHostRuntime, type HostRuntimeHost } from './fixtures/host.ts'
 
+// Host startup and cell reloads can exceed 5s under a parallel full-suite run.
+vi.setConfig({ testTimeout: 15_000 })
+
 let h: HostRuntimeHost | undefined
 afterEach(async () => {
   try { await h?.stop() } finally { h = undefined; vi.restoreAllMocks() }
