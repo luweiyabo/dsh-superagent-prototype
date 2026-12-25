@@ -22,7 +22,7 @@ import type { CleanupConfig, CleanupPlan, CleanupReport, ResolvedCleanupConfig }
 import type { OpenSessionResult, SessionSummary, TranscriptView } from './session-view.ts'
 import type { OutboundMessage, ReceiveResult } from '../core/index.ts'
 import type { HostConfig } from './host-config.ts'
-import type { ProjectCreateInput, ProjectPatch, ProjectRecord } from './projects.ts'
+import type { ProjectCreateInput, ProjectPatchRequest, ProjectRecord } from './projects.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -142,7 +142,7 @@ export interface HostApi {
   'GET projects': { response: { items: ProjectRecord[] } }
   'POST projects': { body: ProjectCreateInput; response: ProjectRecord }
   'GET projects/:id': { response: ProjectRecord }
-  'PATCH projects/:id': { body: ProjectPatch; response: ProjectRecord }
+  'PATCH projects/:id': { body: ProjectPatchRequest; response: ProjectRecord }
   'DELETE projects/:id': { response: { removed: ProjectRecord } }
   'POST projects/:id/action': { body: { action: 'pause' | 'resume' | 'archive' | 'restore' | 'open-main-session' };
     response: { project: ProjectRecord; sessionId?: string; created?: boolean } }

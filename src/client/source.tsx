@@ -13,7 +13,7 @@ import { CheckSetupButton, Hint, LabelValue, LoadState, SetupMessage, StatusHead
 
 function SourceCard({ source }: { source: SourceView }) {
   const { t, call } = usePanel()
-  const { running } = usePanelData()
+  const { running, selectedProjectId, projects } = usePanelData()
   const { reload } = useSettings()
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const refreshLabels = async () => { const { added } = await call('POST sources/:id/labels',
@@ -25,11 +25,18 @@ function SourceCard({ source }: { source: SourceView }) {
   // Saving a modified setup-sensitive field restarts dsh-superagent, interrupting running Assignments.
   const restarts = draft.dirty && source.restarts.some(changed)
   const description = localized(t, source.description)
+  const ownedRepository = source.id === 'github'
+    ? projects.find(project => project.id === selectedProjectId)?.repository : undefined
   // Hide derived facts for unsaved field edits until the new value is saved.
-  const field = (spec: FieldSpec) => <SourceField key={spec.key} field={spec} value={value.config[spec.key]} saved={saved.config[spec.key]}
-    labels={source.labels}
-    refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
-    onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
+  const field = (spec: FieldSpec) => {
+    const lockedRepository = spec.key === 'repository' ? ownedRepository : undefined
+    const shown = lockedRepository !== undefined ? { ...spec, readonly: true } : spec
+    const fieldValue = lockedRepository !== undefined ? lockedRepository : value.config[spec.key]
+    return <SourceField key={spec.key} field={shown} value={fieldValue} saved={saved.config[spec.key]}
+      labels={source.labels}
+      refreshLabels={refreshLabels} fact={spec.type === 'fact' || (!changed(spec.key) && lockedRepository === undefined) ? source.facts[spec.key] : undefined}
+      onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
+  }
   const advanced = source.fields.filter(spec => spec.advanced)
   return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>

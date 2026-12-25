@@ -414,7 +414,12 @@ export class Runtime implements SourceHost {
               if (authoritative) {
                 const repositoryOf = (settings: PolicySettings) =>
                   String((settings.sources.github?.config as Record<string, unknown> | undefined)?.repository ?? '').trim()
-                if (repositoryOf(candidate) !== repositoryOf(current)) {
+                const requested = repositoryOf(candidate)
+                const stored = repositoryOf(current)
+                // A project Source may repeat the registry-owned repository (new projects start with an empty field) or
+                // keep its stored value, but can never switch to another repository from Source settings.
+                if (requested !== stored && requested !== ''
+                  && requested.toLowerCase() !== authoritative.trim().toLowerCase()) {
                   throw new UserError('repositoryReadOnly', { repository: authoritative })
                 }
               }

@@ -1,8 +1,9 @@
 /** Operations & governance panel: context budget/epochs, workspaces, session transcripts, watchdog, cleanup, backups, security, notifications, metrics, intake and manual domain input. */
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import type { ApiResponse } from './api.ts'
-import { Button, Icon, Input, Modal } from './controls.tsx'
+import type { ApiResponse, ProjectRow } from './api.ts'
+import { Button, Icon, Input, Modal, Tag } from './controls.tsx'
 import { usePanel, usePanelData } from './provider.tsx'
+import { settingsRoute } from './route.ts'
 import { errorText } from './text.ts'
 import { Hint, Section } from './widgets.tsx'
 
@@ -52,13 +53,27 @@ export function TranscriptButton({ sessionId, label, variant = 'ghost' }: { sess
   </>
 }
 
-function ProjectsPanel() {
-  const { t, call, notify, openSession } = usePanel()
+interface ProjectEditDraft {
+  name: string
+  rootPath: string
+  repository: string
+  maxWorkers: string
+  weight: string
+}
+
+function projectStatusTone(status: ProjectRow['status']): 'success' | 'warning' | 'quiet' {
+  return status === 'active' ? 'success' : status === 'paused' ? 'warning' : 'quiet'
+}
+
+function ProjectsPanel({ onClose }: { onClose: () => void }) {
+  const { t, call, notify, openSession, navigate } = usePanel()
   const { projects, selectedProjectId, selectProject, reload } = usePanelData()
   const [name, setName] = useState('')
   const [rootPath, setRootPath] = useState('')
   const [repository, setRepository] = useState('')
   const [busy, setBusy] = useState(false)
+  const [editingId, setEditingId] = useState<string>()
+  const [edit, setEdit] = useState<ProjectEditDraft>()
   const run = async (work: () => Promise<unknown>) => {
     if (busy) return
     setBusy(true)
@@ -68,9 +83,12 @@ function ProjectsPanel() {
   }
   const create = () => run(async () => {
     const trimmedRepository = repository.trim()
-    await call('POST projects', { body: { name: name.trim(), rootPath: rootPath.trim(),
+    const trimmedName = name.trim()
+    const created = await call('POST projects', { body: { name: trimmedName, rootPath: rootPath.trim(),
       ...(trimmedRepository ? { repository: trimmedRepository } : {}) } })
     setName(''); setRootPath(''); setRepository('')
+    if (created?.id) selectProject(created.id)
+    notify(t('projectCreated', { name: created?.name ?? trimmedName }))
   })
   const action = (id: string, kind: 'pause' | 'resume' | 'archive' | 'restore') =>
     run(() => call('POST projects/:id/action', { id, body: { action: kind } }))
@@ -78,41 +96,168 @@ function ProjectsPanel() {
     const opened = await call('POST projects/:id/action', { id, body: { action: 'open-main-session' } })
     if (opened.sessionId) await openSession(opened.sessionId)
   })
+  const configureSources = (project: ProjectRow) => {
+    selectProject(project.id)
+    navigate(settingsRoute('source'))
+    onClose()
+  }
+  const startEdit = (project: ProjectRow) => {
+    setEditingId(project.id)
+    setEdit({
+      name: project.name,
+      rootPath: project.rootPath ?? '',
+      repository: project.repository ?? '',
+      maxWorkers: project.maxWorkers === undefined ? '' : String(project.maxWorkers),
+      weight: project.weight === undefined ? '' : String(project.weight),
+    })
+  }
+  const cancelEdit = () => { setEditingId(undefined); setEdit(undefined) }
+  const saveEdit = (project: ProjectRow) => run(async () => {
+    if (!edit) return
+    const savedName = edit.name.trim()
+    await call('PATCH projects/:id', { id: project.id, body: {
+      name: savedName,
+      rootPath: edit.rootPath.trim(),
+      repository: edit.repository.trim() || null,
+      maxWorkers: edit.maxWorkers.trim() ? Number(edit.maxWorkers) : null,
+      weight: edit.weight.trim() ? Number(edit.weight) : null,
+    } })
+    cancelEdit()
+    notify(t('projectUpdated', { name: savedName }))
+  })
   const remove = (id: string) => run(() => call('DELETE projects/:id', { id }))
-  return <>
-    <Row>
-      <Input aria-label={t('projectName')} value={name} onChange={event => setName(event.target.value)} placeholder={t('projectName')} />
-      <Input aria-label={t('projectRootPath')} value={rootPath} onChange={event => setRootPath(event.target.value)}
-        placeholder={t('projectRootPath')} />
-      <Input aria-label={t('projectRepository')} value={repository} onChange={event => setRepository(event.target.value)}
-        placeholder={t('projectRepository')} />
-      <Button variant="outline" size="sm" disabled={busy || !name.trim() || !rootPath.trim()}
-        onClick={() => { void create() }}>{t('projectCreate')}</Button>
-    </Row>
-    <ul className="dt-list">{projects.map(project => <li key={project.id} className="dt-row"><div className="dt-row-main">
-      <div className="dt-row-title">{project.name} · {project.id} · {project.status}</div>
-      <div className="dt-row-meta">{[project.rootPath, project.repository].filter(Boolean).join(' · ')}</div>
-      <Row>
-        <Button variant="outline" size="sm" disabled={project.status === 'archived'}
-          onClick={() => selectProject(project.id)}>{project.id === selectedProjectId ? t('operationsActive') : t('projectSelect')}</Button>
-        <Button variant="outline" size="sm" disabled={project.status === 'archived' || busy}
-          onClick={() => { void openMain(project.id) }}>{t('projectOpenSession')}</Button>
-        {project.status === 'active' && <Button variant="ghost" size="sm" disabled={busy}
-          onClick={() => { void action(project.id, 'pause') }}>{t('projectPause')}</Button>}
-        {project.status === 'paused' && <Button variant="ghost" size="sm" disabled={busy}
-          onClick={() => { void action(project.id, 'resume') }}>{t('projectResume')}</Button>}
-        {project.status !== 'archived' && <Button variant="ghost" size="sm" disabled={busy}
-          onClick={() => { void action(project.id, 'archive') }}>{t('projectArchive')}</Button>}
-        {project.status === 'archived' && <Button variant="ghost" size="sm" disabled={busy}
-          onClick={() => { void action(project.id, 'restore') }}>{t('projectRestore')}</Button>}
-        {project.status !== 'active' && <Button variant="ghost" size="sm" disabled={busy}
-          onClick={() => { void remove(project.id) }}>{t('projectDelete')}</Button>}
-      </Row>
-    </div></li>)}</ul>
-  </>
+  return <div className="dt-projects-body">
+    <section className="dt-project-section">
+      <div className="dt-project-section-head">
+        <h3 className="dt-project-section-title">{t('projectNew')}</h3>
+        <Hint>{t('projectCreateHint')}</Hint>
+      </div>
+      <form className="dt-projects-create" onSubmit={event => { event.preventDefault(); void create() }}>
+        <label className="dt-field">
+          <span className="dt-field-label">{t('projectName')}</span>
+          <Input aria-label={t('projectName')} value={name} onChange={event => setName(event.target.value)}
+            placeholder={t('projectNamePlaceholder')} />
+        </label>
+        <label className="dt-field">
+          <span className="dt-field-label">{t('projectRootPath')}</span>
+          <Input aria-label={t('projectRootPath')} value={rootPath} onChange={event => setRootPath(event.target.value)}
+            placeholder={t('projectRootPlaceholder')} />
+        </label>
+        <label className="dt-field">
+          <span className="dt-field-label">{t('projectRepository')}</span>
+          <Input aria-label={t('projectRepository')} value={repository} onChange={event => setRepository(event.target.value)}
+            placeholder={t('projectRepositoryPlaceholder')} />
+        </label>
+        <Button type="submit" variant="primary" size="md" icon={<Icon name="plus" size={14} />}
+          disabled={busy || !name.trim() || !rootPath.trim()}>{t('projectCreate')}</Button>
+      </form>
+      <Hint>{t('projectRootHint')}</Hint>
+    </section>
+    <section className="dt-project-section">
+      <div className="dt-project-section-head">
+        <h3 className="dt-project-section-title">{t('projectExisting')}</h3>
+        <span className="dt-count">{projects.length}</span>
+      </div>
+      <ul className="dt-list dt-projects-list">{projects.map(project => {
+        const editing = editingId === project.id && edit !== undefined
+        const current = project.id === selectedProjectId
+        return <li key={project.id} className="dt-row dt-project-card" data-current={current || undefined}>
+          <div className="dt-project-head">
+            <h4 className="dt-project-name">{project.name}</h4>
+            <Tag tone={projectStatusTone(project.status)}>{t(`projectStatus.${project.status}`)}</Tag>
+            {current && <Tag tone="info">{t('projectCurrent')}</Tag>}
+          </div>
+          <dl className="dt-project-meta">
+            <div>
+              <dt>{t('projectIdLabel')}</dt>
+              <dd className="dt-mono">{project.id}</dd>
+            </div>
+            <div>
+              <dt>{t('projectDirectoryLabel')}</dt>
+              <dd className="dt-mono">{project.rootPath ?? t('projectNoRootPath')}</dd>
+            </div>
+            <div>
+              <dt>{t('projectRepositoryLabel')}</dt>
+              <dd className={project.repository ? 'dt-mono' : 'dt-project-unset'}>{project.repository ?? t('projectNoRepository')}</dd>
+            </div>
+            {project.maxWorkers !== undefined && <div>
+              <dt>{t('projectMaxWorkers')}</dt>
+              <dd>{project.maxWorkers}</dd>
+            </div>}
+            {project.weight !== undefined && <div>
+              <dt>{t('projectWeight')}</dt>
+              <dd>{project.weight}</dd>
+            </div>}
+          </dl>
+          {editing && <form className="dt-project-edit" onSubmit={event => { event.preventDefault(); void saveEdit(project) }}>
+            <div className="dt-project-edit-grid">
+              <label className="dt-field">
+                <span className="dt-field-label">{t('projectName')}</span>
+                <Input aria-label={t('projectName')} value={edit.name}
+                  onChange={event => setEdit({ ...edit, name: event.target.value })} />
+              </label>
+              <label className="dt-field">
+                <span className="dt-field-label">{t('projectRootPath')}</span>
+                <Input aria-label={t('projectRootPath')} value={edit.rootPath}
+                  onChange={event => setEdit({ ...edit, rootPath: event.target.value })} />
+              </label>
+              <label className="dt-field">
+                <span className="dt-field-label">{t('projectRepository')}</span>
+                <Input aria-label={t('projectRepository')} value={edit.repository} placeholder={t('projectRepositoryPlaceholder')}
+                  onChange={event => setEdit({ ...edit, repository: event.target.value })} />
+              </label>
+              <label className="dt-field">
+                <span className="dt-field-label">{t('projectMaxWorkers')}</span>
+                <Input type="number" min={1} aria-label={t('projectMaxWorkers')} value={edit.maxWorkers}
+                  placeholder={t('projectOptional')} onChange={event => setEdit({ ...edit, maxWorkers: event.target.value })} />
+              </label>
+              <label className="dt-field">
+                <span className="dt-field-label">{t('projectWeight')}</span>
+                <Input type="number" min={1} aria-label={t('projectWeight')} value={edit.weight}
+                  placeholder={t('projectOptional')} onChange={event => setEdit({ ...edit, weight: event.target.value })} />
+              </label>
+            </div>
+            <div className="dt-project-edit-actions">
+              <Button type="submit" variant="primary" size="sm" disabled={busy || !edit.name.trim() || !edit.rootPath.trim()}>
+                {t('projectSave')}</Button>
+              <Button variant="ghost" size="sm" onClick={cancelEdit}>{t('projectCancel')}</Button>
+            </div>
+          </form>}
+          <div className="dt-project-actions">
+            <div className="dt-project-actions-main">
+              <Button variant="outline" size="sm" disabled={project.status === 'archived'}
+                onClick={() => selectProject(project.id)}>{current ? t('projectCurrent') : t('projectSelect')}</Button>
+              <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />}
+                disabled={project.status === 'archived' || busy}
+                onClick={() => { void openMain(project.id) }}>{t('projectOpenSession')}</Button>
+              <Button variant="outline" size="sm" icon={<Icon name="edit" size={14} />}
+                disabled={project.status === 'archived' || busy}
+                onClick={() => { if (editing) cancelEdit(); else startEdit(project) }}>{t('projectEdit')}</Button>
+              <Button variant="ghost" size="sm" icon={<Icon name="settings" size={14} />}
+                disabled={project.status === 'archived'}
+                onClick={() => configureSources(project)}>{t('projectConfigureSources')}</Button>
+            </div>
+            <div className="dt-project-actions-life">
+              {project.status === 'active' && <Button variant="ghost" size="sm" disabled={busy}
+                onClick={() => { void action(project.id, 'pause') }}>{t('projectPause')}</Button>}
+              {project.status === 'paused' && <Button variant="ghost" size="sm" disabled={busy}
+                onClick={() => { void action(project.id, 'resume') }}>{t('projectResume')}</Button>}
+              {project.status !== 'archived' && <Button variant="ghost" size="sm" disabled={busy}
+                onClick={() => { void action(project.id, 'archive') }}>{t('projectArchive')}</Button>}
+              {project.status === 'archived' && <Button variant="ghost" size="sm" disabled={busy}
+                onClick={() => { void action(project.id, 'restore') }}>{t('projectRestore')}</Button>}
+              {project.status !== 'active' && <Button variant="ghost" size="sm" className="dt-project-delete" disabled={busy}
+                onClick={() => { void remove(project.id) }}>{t('projectDelete')}</Button>}
+            </div>
+          </div>
+        </li>
+      })}</ul>
+      <Hint>{t('projectSourcesHint')}</Hint>
+    </section>
+  </div>
 }
 
-/** Header project selector and modal listing host projects with create and lifecycle actions. */
+/** Header project selector and modal listing host projects with create, edit, source configuration and lifecycle actions. */
 export function ProjectSwitcher() {
   const { t } = usePanel()
   const { projects, selectedProjectId, selectProject } = usePanelData()
@@ -122,12 +267,12 @@ export function ProjectSwitcher() {
     {selectable.length > 0 && <select aria-label={t('projectSelector')} className="dt-select" value={selectedProjectId ?? ''}
       onChange={event => selectProject(event.target.value || undefined)}>
       <option value="">{t('projectSelector')}</option>
-      {selectable.map(project => <option key={project.id} value={project.id}>{project.name} · {project.status}</option>)}
+      {selectable.map(project => <option key={project.id} value={project.id}>{project.name} · {t(`projectStatus.${project.status}`)}</option>)}
     </select>}
-    <Button variant="ghost" size="sm" onClick={() => setOpen(true)}>{t('projects')}</Button>
+    <Button variant="outline" size="sm" icon={<Icon name="folder" size={14} />} onClick={() => setOpen(true)}>{t('projects')}</Button>
     <Modal className="dt-projects-modal" open={open} onClose={() => setOpen(false)} title={t('projects')}
       description={t('projectsHint')} closeLabel={t('close')} footer={<Button variant="primary" onClick={() => setOpen(false)}>{t('close')}</Button>}>
-      <ProjectsPanel />
+      <ProjectsPanel onClose={() => setOpen(false)} />
     </Modal>
   </>
 }

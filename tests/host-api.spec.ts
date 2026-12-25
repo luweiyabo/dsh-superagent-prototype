@@ -190,6 +190,12 @@ it('rejects repository writes in project settings when the registry owns the rep
   expect(saved.status).toBe(400)
   expect(saved.body).toMatchObject({ code: 'repositoryReadOnly', values: { repository: 'acme/one' } })
   expect(host.registry.get(id)?.repository).toBe('acme/one')
+  // Repeating the registry-owned repository (or leaving the field empty) is allowed for a new project Source.
+  const repeated = await host.api('PUT', `projects/${id}/settings/source:github`, {
+    value: { enabled: false, config: { repository: 'acme/one', cli: '' } }, revision: 0,
+  })
+  expect(repeated.status).toBe(200)
+  expect(repeated.body).toMatchObject({ saved: true })
 })
 
 it('exposes and updates Feishu direct-message default projects through the host API', async () => {

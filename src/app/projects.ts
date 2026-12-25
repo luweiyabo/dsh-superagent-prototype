@@ -51,6 +51,16 @@ export interface ProjectPatch {
   metadata?: Record<string, unknown>
 }
 
+/** HTTP body accepted when updating a project; null clears an optional field. */
+export interface ProjectPatchRequest {
+  name?: string
+  rootPath?: string | null
+  repository?: string | null
+  maxWorkers?: number | null
+  weight?: number | null
+  metadata?: Record<string, unknown> | null
+}
+
 interface ProjectRegistryFile {
   version: 1
   projects: ProjectRecord[]

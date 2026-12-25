@@ -15,7 +15,7 @@ const t = ((key: keyof typeof zh, values: Record<string, unknown> = {}) => {
   return template.replace(/\{(\w+)\}/g, (match, name: string) => name in values ? String(values[name]) : match)
 }) as T
 
-type Project = { id: string; name: string; rootPath: string; status: 'active' | 'paused' | 'archived'; createdAt: string; updatedAt: string }
+type Project = { id: string; name: string; rootPath: string; repository?: string; maxWorkers?: number; weight?: number; status: 'active' | 'paused' | 'archived'; createdAt: string; updatedAt: string }
 const at = '2026-12-23T00:00:00Z'
 let projects: Project[] = []
 let requests: { path: string; method: string; body?: unknown }[] = []
@@ -55,11 +55,33 @@ function serve(initial: Project[] = [{ id: 'alpha', name: 'Alpha', rootPath: '/s
     const projectOverview = /^projects\/([^/]+)\/overview$/.exec(path)
     if (method === 'GET' && projectOverview) return Response.json(overview())
     if (method === 'POST' && path === 'projects') {
-      const input = body as { name: string; rootPath: string }
+      const input = body as { name: string; rootPath: string; repository?: string; maxWorkers?: number; weight?: number }
       const id = input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')
-      const project: Project = { id, name: input.name, rootPath: input.rootPath, status: 'active', createdAt: at, updatedAt: at }
+      const project: Project = { id, name: input.name, rootPath: input.rootPath, status: 'active', createdAt: at, updatedAt: at,
+        ...(input.repository ? { repository: input.repository } : {}),
+        ...(input.maxWorkers !== undefined ? { maxWorkers: input.maxWorkers } : {}),
+        ...(input.weight !== undefined ? { weight: input.weight } : {}) }
       projects = [...projects, project]
       return Response.json(project)
+    }
+    const patch = /^projects\/([^/]+)$/.exec(path)
+    if (method === 'PATCH' && patch) {
+      const id = patch[1]!
+      const input = body as Partial<Project> & { repository?: string | null; maxWorkers?: number | null; weight?: number | null }
+      const project = projects.find(item => item.id === id)!
+      Object.assign(project, {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.rootPath !== undefined ? { rootPath: input.rootPath } : {}),
+        ...(input.maxWorkers === null ? { maxWorkers: undefined } : input.maxWorkers !== undefined ? { maxWorkers: input.maxWorkers } : {}),
+        ...(input.weight === null ? { weight: undefined } : input.weight !== undefined ? { weight: input.weight } : {}),
+      })
+      if (input.repository === null) delete project.repository
+      else if (input.repository !== undefined) project.repository = input.repository
+      return Response.json(project)
+    }
+    if (method === 'GET' && /^projects\/[^/]+\/settings$/.test(path)) {
+      return Response.json({ blocks: { policy: { value: {}, revision: 0 }, eval: { value: {}, revision: 0 }, executor: { value: {}, revision: 0 } },
+        sources: [], policyVersion: 'v', environment: { root: '', variables: [] } })
     }
     const action = /^projects\/([^/]+)\/action$/.exec(path)
     if (method === 'POST' && action) {
@@ -137,7 +159,7 @@ it('lists projects, switches the selected project scope, creates a project, and 
   await settle()
   expect(requests.find(request => request.method === 'POST' && request.path === 'projects/beta/action'))
     .toMatchObject({ body: { action: 'pause' } })
-  expect(row('Beta').textContent).toContain('paused')
+  expect(row('Beta').textContent).toContain(zh['projectStatus.paused'])
   await act(async () => { [...row('Beta').querySelectorAll('button')].find(item => item.textContent === zh.projectDelete)!.click() })
   await settle()
   expect(requests.some(request => request.method === 'DELETE' && request.path === 'projects/beta')).toBe(true)
@@ -166,9 +188,9 @@ it('recovers to host state when the selected project is archived or deleted and 
   expect(selector()!.value).toBe('')
   expect([...selector()!.options].map(option => option.value)).not.toContain('alpha')
   expect(document.querySelector('p.dt-error')).toBeNull()
-  expect(row('Alpha').textContent).toContain('archived')
+  expect(row('Alpha').textContent).toContain(zh['projectStatus.archived'])
   const selectAlpha = [...row('Alpha').querySelectorAll('button')]
-    .find(item => item.textContent === zh.projectSelect || item.textContent === zh.operationsActive)! as HTMLButtonElement
+    .find(item => item.textContent === zh.projectSelect || item.textContent === zh.projectCurrent)! as HTMLButtonElement
   expect(selectAlpha.disabled).toBe(true)
 
   // Deleting the selected paused project also recovers to host state without a stuck error.
@@ -176,13 +198,13 @@ it('recovers to host state when the selected project is archived or deleted and 
   expect(requests.some(request => request.method === 'GET' && request.path === 'projects/beta/state')).toBe(true)
   await act(async () => { [...row('Beta').querySelectorAll('button')].find(item => item.textContent === zh.projectPause)!.click() })
   await settle()
-  expect(row('Beta').textContent).toContain('paused')
+  expect(row('Beta').textContent).toContain(zh['projectStatus.paused'])
   await act(async () => { [...row('Beta').querySelectorAll('button')].find(item => item.textContent === zh.projectDelete)!.click() })
   await settle()
   expect(requests.some(request => request.method === 'DELETE' && request.path === 'projects/beta')).toBe(true)
   expect(selector()).toBeNull()
   expect(document.querySelector('p.dt-error')).toBeNull()
-  expect(row('Alpha').textContent).toContain('archived')
+  expect(row('Alpha').textContent).toContain(zh['projectStatus.archived'])
 })
 
 it('falls back to host state when a selected project state read returns 404 or 409', async () => {
@@ -200,4 +222,44 @@ it('falls back to host state when a selected project state read returns 404 or 4
   await setValue(selector(), 'alpha')
   expect(selector().value).toBe('')
   expect(document.querySelector('p.dt-error')).toBeNull()
+})
+
+it('edits a project after creation and opens its per-project source settings', async () => {
+  serve([{ id: 'alpha', name: 'Alpha', rootPath: '/srv/alpha', repository: 'acme/alpha', maxWorkers: 3,
+    status: 'active', createdAt: at, updatedAt: at }])
+  await render()
+  await settle()
+  await act(async () => { button(zh.projects).click() })
+  await settle()
+  await act(async () => {
+    [...row('Alpha').querySelectorAll('button')].find(item => item.textContent?.trim() === zh.projectEdit)!.click()
+  })
+  await settle()
+  const editInput = (label: string) => [...row('Alpha').querySelectorAll('input')]
+    .find(item => item.getAttribute('aria-label') === label)! as HTMLInputElement
+  await setValue(editInput(zh.projectName), 'Alpha Two')
+  await setValue(editInput(zh.projectRootPath), '/srv/alpha-two')
+  await setValue(editInput(zh.projectRepository), 'acme/alpha-two')
+  await setValue(editInput(zh.projectMaxWorkers), '5')
+  await setValue(editInput(zh.projectWeight), '2')
+  await act(async () => {
+    [...row('Alpha').querySelectorAll('button')].find(item => item.textContent?.trim() === zh.projectSave)!.click()
+  })
+  await settle()
+  expect(requests.find(request => request.method === 'PATCH' && request.path === 'projects/alpha')?.body).toEqual({
+    name: 'Alpha Two', rootPath: '/srv/alpha-two', repository: 'acme/alpha-two', maxWorkers: 5, weight: 2,
+  })
+  expect(row('Alpha Two').textContent).toContain('acme/alpha-two')
+  expect(row('Alpha Two').textContent).toContain(zh['projectStatus.active'])
+  expect([...document.querySelectorAll<HTMLSelectElement>(`select[aria-label="${zh.projectSelector}"]`)[0]!.options]
+    .some(option => option.textContent?.includes('Alpha Two'))).toBe(true)
+
+  await act(async () => {
+    [...row('Alpha Two').querySelectorAll('button')].find(item => item.textContent?.trim() === zh.projectConfigureSources)!.click()
+  })
+  await settle()
+  expect(document.querySelector<HTMLSelectElement>(`select[aria-label="${zh.projectSelector}"]`)!.value).toBe('alpha')
+  expect(requests.some(request => request.method === 'GET' && request.path === 'projects/alpha/settings')).toBe(true)
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(document.body.textContent).toContain(zh['settingsGroup.source'])
 })
